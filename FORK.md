@@ -37,9 +37,20 @@ The RustMailStack package pins a tag of this repository (`IRIS_REF` in `versions
 Tagging `vX.Y.Z` here is what makes a new webmail version shippable:
 
 ```bash
-git merge upstream/main && git push origin main
-git tag v0.2.0 && git push origin v0.2.0
+git fetch upstream && git merge upstream/vX.Y.Z && git push origin main
+git tag v0.5.0 && git push origin v0.5.0
 ```
+
+Merge the upstream **release tag**, not `upstream/main`. Upstream keeps landing refactors
+(the Pakem apply-path series reworked mailbox, sending, temp and admin storage right after
+v0.5.0) that are not exercised by this package's container test; a webmail that loses
+move/delete would be a mail outage, not a cosmetic bug. Take those only after reading them.
+
+Current fork state:
+
+| Fork tag | Upstream base | Notes |
+|---|---|---|
+| v0.5.0 | v0.5.0 | aliases + per-domain catch-all, heartbeat; branding hooks kept on the new copy |
 
 ## Licence
 
