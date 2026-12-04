@@ -1,8 +1,8 @@
 //! Folders, message actions (move / read / delete), drafts and sending.
 use crate::email_address::valid_compose_address;
 use crate::{
-    check_read_limit, owned_account, valid_message_id, ApiError, ApiResult, AppState, CurrentUser,
-    S,
+    check_read_limit, mailbox_creds, owned_account, owned_mailbox, valid_message_id, ApiError,
+    ApiResult, AppState, CurrentUser, S,
 };
 use axum::{
     extract::{Path, State},
@@ -14,11 +14,11 @@ use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use iris_auth as auth;
 use iris_config::limits::{
     MAX_ATTACHMENT_NAME_CHARS, MAX_BODY, MAX_COMPOSE_ATTACHMENTS,
-    MAX_COMPOSE_ATTACHMENTS_TOTAL_BYTES, MAX_COMPOSE_ATTACHMENT_BYTES, MAX_HEADER_IDS,
-    MAX_HEADER_ID_LEN, MAX_RECIPIENTS, MAX_SUBJECT, SENDS_PER_HOUR,
+    MAX_COMPOSE_ATTACHMENTS_TOTAL_BYTES, MAX_COMPOSE_ATTACHMENT_BYTES, MAX_COMPOSE_HTML_BYTES,
+    MAX_HEADER_IDS, MAX_HEADER_ID_LEN, MAX_RECIPIENTS, MAX_SUBJECT, SENDS_PER_HOUR,
 };
-use iris_mail::{Compose, ComposeAttachment, FOLDER_ROLES};
-use serde::Deserialize;
+use iris_mail::{html as mail_html, Compose, ComposeAttachment, FOLDER_ROLES};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 pub(crate) fn folder_role(name: &str) -> Result<&'static str, ApiError> {
@@ -43,11 +43,9 @@ pub(crate) async fn folders(
     Path(mailbox_id): Path<String>,
 ) -> ApiResult {
     let account = owned_account(&s, &u, &mailbox_id).await?;
+    let creds = mailbox_creds(&u, &mailbox_id)?;
     check_read_limit(&s, &u).await?;
-    let folders = s
-        .jmap
-        .folders(&u.creds.user, &u.creds.pass, &account)
-        .await?;
+    let folders = s.jmap.folders(&creds.user, &creds.pass, &account).await?;
     Ok(Json(json!({ "folders": folders })).into_response())
 }
 
@@ -66,13 +64,11 @@ pub(crate) async fn move_message(
     Json(b): Json<MoveBody>,
 ) -> ApiResult {
     let account = owned_account(&s, &u, &mailbox_id).await?;
+    let creds = mailbox_creds(&u, &mailbox_id)?;
     message_id(&id)?;
     if let Some(target) = b.folder_id {
         message_id(&target)?;
-        let folders = s
-            .jmap
-            .folders(&u.creds.user, &u.creds.pass, &account)
-            .await?;
+        let folders = s.jmap.folders(&creds.user, &creds.pass, &account).await?;
         if !folders
             .iter()
             .any(|f| f.id == target && f.role == iris_mail::CUSTOM_ROLE)
@@ -80,7 +76,7 @@ pub(crate) async fn move_message(
             return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_folder"));
         }
         s.jmap
-            .move_to_id(&u.creds.user, &u.creds.pass, &account, &id, &target)
+            .move_to_id(&creds.user, &creds.pass, &account, &id, &target)
             .await?;
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
@@ -92,7 +88,7 @@ pub(crate) async fn move_message(
         return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_folder"));
     }
     s.jmap
-        .move_to(&u.creds.user, &u.creds.pass, &account, &id, role)
+        .move_to(&creds.user, &creds.pass, &account, &id, role)
         .await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -109,9 +105,10 @@ pub(crate) async fn set_seen(
     Json(b): Json<SeenBody>,
 ) -> ApiResult {
     let account = owned_account(&s, &u, &mailbox_id).await?;
+    let creds = mailbox_creds(&u, &mailbox_id)?;
     message_id(&id)?;
     s.jmap
-        .set_seen(&u.creds.user, &u.creds.pass, &account, &id, b.seen)
+        .set_seen(&creds.user, &creds.pass, &account, &id, b.seen)
         .await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -123,52 +120,57 @@ pub(crate) async fn delete_message(
     Path((mailbox_id, id)): Path<(String, String)>,
 ) -> ApiResult {
     let account = owned_account(&s, &u, &mailbox_id).await?;
+    let creds = mailbox_creds(&u, &mailbox_id)?;
     message_id(&id)?;
     let roles = s
         .jmap
-        .message_roles(&u.creds.user, &u.creds.pass, &account, &id)
+        .message_roles(&creds.user, &creds.pass, &account, &id)
         .await?;
     if !roles.iter().any(|r| r == "trash" || r == "drafts") {
         return Err(ApiError(StatusCode::CONFLICT, "move_to_trash_first"));
     }
     s.jmap
-        .destroy_one(&u.creds.user, &u.creds.pass, &account, &id)
+        .destroy_one(&creds.user, &creds.pass, &account, &id)
         .await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Serialize, Default, Clone)]
 pub(crate) struct ComposeBody {
     #[serde(default)]
-    to: Vec<String>,
+    pub(crate) to: Vec<String>,
     #[serde(default)]
-    cc: Vec<String>,
+    pub(crate) cc: Vec<String>,
     #[serde(default)]
-    bcc: Vec<String>,
+    pub(crate) bcc: Vec<String>,
     #[serde(default)]
-    subject: String,
+    pub(crate) subject: String,
     #[serde(default)]
-    text: String,
-    in_reply_to: Option<String>,
+    pub(crate) text: String,
+    /// Rich-text body, when the user composed in HTML mode. Sanitized
+    /// in `build()`; `None` means plain text only.
     #[serde(default)]
-    references: Vec<String>,
+    pub(crate) html: Option<String>,
+    pub(crate) in_reply_to: Option<String>,
+    #[serde(default)]
+    pub(crate) references: Vec<String>,
     /// Existing draft this replaces (deleted on save/send).
-    draft_id: Option<String>,
+    pub(crate) draft_id: Option<String>,
     /// Files to attach: base64-encoded content, decoded and size-checked in
     /// `build()`. Kept as JSON (no multipart anywhere in this codebase).
     #[serde(default)]
-    attachments: Vec<AttachmentBody>,
+    pub(crate) attachments: Vec<AttachmentBody>,
 }
 
 /// One attachment as the web sends it: base64 content + metadata.
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize, Clone)]
 pub(crate) struct AttachmentBody {
     #[serde(default)]
-    name: String,
+    pub(crate) name: String,
     #[serde(default)]
-    content_type: String,
+    pub(crate) content_type: String,
     #[serde(default)]
-    data: String,
+    pub(crate) data: String,
 }
 
 fn clean_list(v: &[String]) -> Result<Vec<String>, ApiError> {
@@ -248,11 +250,40 @@ fn clean_attachments(v: &[AttachmentBody]) -> Result<Vec<ComposeAttachment>, Api
     Ok(out)
 }
 
-fn build(u: &CurrentUser, b: ComposeBody) -> Result<(Compose, Option<String>), ApiError> {
+/// Builds the validated send/draft payload. `from` is the active
+/// mailbox's address, so a send from a linked mailbox carries that
+/// mailbox as its From, never the login (primary) address.
+pub(crate) fn build(from: &str, b: ComposeBody) -> Result<(Compose, Option<String>), ApiError> {
     if b.subject.len() > MAX_SUBJECT || b.text.len() > MAX_BODY || b.subject.contains(['\r', '\n'])
     {
         return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_request"));
     }
+    // HTML is sanitized server-side before it is stored or sent, and the
+    // plain-text part is always present: when the user wrote HTML only,
+    // it is derived from the sanitized HTML; otherwise the typed text
+    // stands. A message that sanitizes down to nothing is plain text.
+    let html = match &b.html {
+        Some(h) if h.len() > MAX_COMPOSE_HTML_BYTES => {
+            return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_request"));
+        }
+        Some(h) => {
+            let clean = mail_html::sanitize_html(h);
+            if clean.trim().is_empty() {
+                None
+            } else {
+                Some(clean)
+            }
+        }
+        None => None,
+    };
+    let text = if b.text.is_empty() {
+        match &html {
+            Some(h) => mail_html::html_to_text(h),
+            None => String::new(),
+        }
+    } else {
+        b.text
+    };
     let (to, cc, bcc) = (clean_list(&b.to)?, clean_list(&b.cc)?, clean_list(&b.bcc)?);
     if to.len() + cc.len() + bcc.len() > MAX_RECIPIENTS {
         return Err(ApiError(StatusCode::BAD_REQUEST, "too_many_recipients"));
@@ -261,12 +292,13 @@ fn build(u: &CurrentUser, b: ComposeBody) -> Result<(Compose, Option<String>), A
         message_id(d)?;
     }
     let c = Compose {
-        from: u.email.clone(),
+        from: from.to_string(),
         to,
         cc,
         bcc,
         subject: b.subject,
-        text: b.text,
+        text,
+        html,
         in_reply_to: clean_ids(b.in_reply_to).into_iter().next(),
         references: clean_ids(b.references),
         attachments: clean_attachments(&b.attachments)?,
@@ -280,14 +312,15 @@ pub(crate) async fn save_draft(
     Path(mailbox_id): Path<String>,
     Json(b): Json<ComposeBody>,
 ) -> ApiResult {
-    let account = owned_account(&s, &u, &mailbox_id).await?;
-    let (c, replace) = build(&u, b)?;
+    let mb = owned_mailbox(&s, &u, &mailbox_id).await?;
+    let creds = mailbox_creds(&u, &mailbox_id)?;
+    let (c, replace) = build(&mb.email, b)?;
     let id = s
         .jmap
         .save_draft(
-            &u.creds.user,
-            &u.creds.pass,
-            &account,
+            &creds.user,
+            &creds.pass,
+            &mb.account_id,
             &c,
             replace.as_deref(),
         )
@@ -296,7 +329,7 @@ pub(crate) async fn save_draft(
 }
 
 /// First recipient outside our own domains, if any.
-fn first_external<'a>(s: &AppState, c: &'a Compose) -> Option<&'a str> {
+pub(crate) fn first_external<'a>(s: &AppState, c: &'a Compose) -> Option<&'a str> {
     c.to.iter()
         .chain(&c.cc)
         .chain(&c.bcc)
@@ -307,31 +340,18 @@ fn first_external<'a>(s: &AppState, c: &'a Compose) -> Option<&'a str> {
         .map(String::as_str)
 }
 
-pub(crate) async fn send(
-    State(s): S,
-    Extension(u): Extension<CurrentUser>,
-    Path(mailbox_id): Path<String>,
-    Json(b): Json<ComposeBody>,
-) -> ApiResult {
-    let account = owned_account(&s, &u, &mailbox_id).await?;
-    let (c, draft) = build(&u, b)?;
-    if c.to.is_empty() && c.cc.is_empty() && c.bcc.is_empty() {
-        return Err(ApiError(StatusCode::BAD_REQUEST, "no_recipients"));
-    }
-    let external = first_external(&s, &c).is_some();
-    if external && s.relay.is_none() && !s.config.send_external {
-        return Err(ApiError(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "external_sending_disabled",
-        ));
-    }
-
-    let subject = auth::hash_token(&format!("send:{}", u.user_id));
+/// Reserve one slot of the hourly send cap, atomically: the single INSERT
+/// is an atomic statement under SQLite's write lock, so two concurrent
+/// sends cannot both pass the cap (TOCTOU). `false` means the user is at
+/// the cap. The reservation happens at dispatch time, in the sweeper, not
+/// at queue time: a queued send must not consume a slot it may never use
+/// (the user can still undo it).
+pub(crate) async fn reserve_send_slot(
+    pool: &sqlx::SqlitePool,
+    user_id: &str,
+) -> Result<bool, sqlx::Error> {
+    let subject = auth::hash_token(&format!("send:{user_id}"));
     let since = (chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339();
-    // Reserve a slot atomically BEFORE delivery so two concurrent sends
-    // cannot both pass the hourly cap (TOCTOU). The single INSERT is an
-    // atomic statement under SQLite's write lock: the second request sees
-    // the first's committed row and gets 0 rows_affected -> 429.
     let reserved = sqlx::query(
         "INSERT INTO rate_limit_events (id, subject_hash, action, occurred_at, outcome) \
          SELECT ?, ?, 'send', ?, 'allowed' \
@@ -343,49 +363,61 @@ pub(crate) async fn send(
     .bind(&subject)
     .bind(&since)
     .bind(SENDS_PER_HOUR)
-    .execute(&s.pool)
+    .execute(pool)
     .await?;
-    if reserved.rows_affected() == 0 {
-        return Err(ApiError(StatusCode::TOO_MANY_REQUESTS, "too_many_sends"));
-    }
+    Ok(reserved.rows_affected() > 0)
+}
 
-    // The Sent copy and the rate-limit row are bookkeeping *after* delivery:
-    // failing either must never turn an already-delivered message into an
-    // error (a client retry would double-send) or silently drop the Sent
-    // copy. The relay branch therefore reports the copy outcome honestly
-    // (`sent_copy: false`) while still answering success; the JMAP branch
-    // files Sent atomically with submission, so its copy always holds.
-    let sent_copy = match (&s.relay, external) {
-        // Other domains go out through the relay (it also delivers our local recipients via MX);
-        // the copy for Sent is filed afterwards. A failed copy doesn't undo a sent message.
-        (Some(relay), true) => {
-            relay.send(&c).await?;
-            match s
-                .jmap
-                .store_sent(&u.creds.user, &u.creds.pass, &account, &c, draft.as_deref())
-                .await
-            {
-                Ok(()) => true,
-                Err(e) => {
-                    tracing::error!("sent via relay but Sent copy failed: {e}");
-                    false
-                }
-            }
-        }
-        _ => {
-            s.jmap
-                .send(&u.creds.user, &u.creds.pass, &account, &c, draft.as_deref())
-                .await?;
-            true
-        }
-    };
-    // Best effort only: the message is already delivered, so a failed
-    // bookkeeping insert must not fail the request (and invite a retry
-    // that would double-send). Cost: this one send is not counted
-    // against the hourly limit.
-    // (Reservation now happens atomically before delivery, so this is
-    // no longer needed.)
-    Ok(Json(json!({ "sent": true, "sent_copy": sent_copy })).into_response())
+/// Queue a compose send for the undo window instead of dispatching it:
+/// the message goes out from the background sweeper once `send_at`
+/// passes, and the web offers Undo until then. Validation and the
+/// external-sending gate still fail fast here, so a request that could
+/// never send is refused at once; the hourly cap is enforced at dispatch
+/// time instead (see `reserve_send_slot`).
+pub(crate) async fn send(
+    State(s): S,
+    Extension(u): Extension<CurrentUser>,
+    Path(mailbox_id): Path<String>,
+    Json(b): Json<ComposeBody>,
+) -> ApiResult {
+    let mb = owned_mailbox(&s, &u, &mailbox_id).await?;
+    let creds = mailbox_creds(&u, &mailbox_id)?;
+    let (c, _draft) = build(&mb.email, b.clone())?;
+    if c.to.is_empty() && c.cc.is_empty() && c.bcc.is_empty() {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "no_recipients"));
+    }
+    if first_external(&s, &c).is_some() && s.relay.is_none() && !s.config.send_external {
+        return Err(ApiError(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "external_sending_disabled",
+        ));
+    }
+    let queued =
+        crate::pending_sends::queue(&s, &u, &mailbox_id, &mb.account_id, &mb.email, creds, b)
+            .await?;
+    // The send happened (it sits in the undo queue now): record the
+    // mailbox and how many recipients it has, never the addresses.
+    crate::audit::record(
+        &s.pool,
+        Some(&u.user_id),
+        &u.email,
+        crate::audit::MAIL_SEND,
+        Some("mailbox"),
+        Some(&mailbox_id),
+        json!({
+            "mailbox_id": mailbox_id,
+            "recipients": c.to.len() + c.cc.len() + c.bcc.len(),
+            "pending_id": queued.id,
+        }),
+        Some(&u.ip),
+    )
+    .await;
+    Ok(Json(json!({
+        "pending": true,
+        "id": queued.id,
+        "send_at": queued.send_at,
+    }))
+    .into_response())
 }
 
 #[cfg(test)]
@@ -419,15 +451,15 @@ mod tests {
         );
     }
 
-    fn test_user() -> CurrentUser {
-        CurrentUser {
-            user_id: "u1".into(),
-            email: "me@x.id".into(),
-            creds: crate::Creds {
-                user: "me@x.id".into(),
-                pass: "secret".into(),
-            },
-        }
+    #[test]
+    fn from_is_the_active_mailbox_address() {
+        // Compose sends from the active mailbox, never the login
+        // (primary) address: a linked mailbox's mail carries that
+        // mailbox as its From.
+        let (c, _) = build("bob@x.id", body_with(vec![])).expect("valid compose");
+        assert_eq!(c.from, "bob@x.id");
+        let (c, _) = build("me@x.id", body_with(vec![])).expect("valid compose");
+        assert_eq!(c.from, "me@x.id");
     }
 
     fn att(name: &str, content_type: &str, bytes: &[u8]) -> AttachmentBody {
@@ -447,7 +479,7 @@ mod tests {
     }
 
     fn invalid(b: ComposeBody) {
-        let err = build(&test_user(), b).expect_err("must be rejected");
+        let err = build("me@x.id", b).expect_err("must be rejected");
         assert_eq!(err.0, StatusCode::BAD_REQUEST);
         assert_eq!(err.1, "invalid_attachment");
     }
@@ -455,7 +487,7 @@ mod tests {
     #[test]
     fn attachments_happy_path() {
         let (c, _) = build(
-            &test_user(),
+            "me@x.id",
             body_with(vec![
                 att("notes.txt", "text/plain", b"hello"),
                 att("blob.bin", "", b"\x00\x01"),
@@ -511,6 +543,45 @@ mod tests {
             "text/plain\r\nInjected: yes",
             b"x",
         )]));
+    }
+
+    #[test]
+    fn html_is_sanitized_and_text_derived_when_empty() {
+        let mut b = body_with(vec![]);
+        b.html = Some("<p>Hello <b>world</b></p><script>alert(1)</script>".into());
+        b.text = String::new();
+        let (c, _) = build("me@x.id", b).expect("valid html compose");
+        assert_eq!(c.html.as_deref(), Some("<p>Hello <b>world</b></p>"));
+        assert_eq!(c.text, "Hello world");
+    }
+
+    #[test]
+    fn html_script_only_becomes_plain_text() {
+        let mut b = body_with(vec![]);
+        b.html = Some("<script>alert(1)</script>".into());
+        b.text = String::new();
+        let (c, _) = build("me@x.id", b).expect("valid compose");
+        assert_eq!(c.html, None);
+        assert_eq!(c.text, "");
+    }
+
+    #[test]
+    fn typed_text_stands_when_html_present() {
+        let mut b = body_with(vec![]);
+        b.html = Some("<p>Rich</p>".into());
+        b.text = "Typed".into();
+        let (c, _) = build("me@x.id", b).expect("valid compose");
+        assert_eq!(c.text, "Typed");
+        assert_eq!(c.html.as_deref(), Some("<p>Rich</p>"));
+    }
+
+    #[test]
+    fn oversize_html_is_rejected() {
+        let mut b = body_with(vec![]);
+        b.html = Some("x".repeat(MAX_COMPOSE_HTML_BYTES + 1));
+        let err = build("me@x.id", b).expect_err("must be rejected");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        assert_eq!(err.1, "invalid_request");
     }
 
     #[test]

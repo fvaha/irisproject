@@ -1,5 +1,6 @@
 import { SITE, footerLinks, initSite, setPage } from './site'
 import { BRAND, brandHost, initBrand } from './brand'
+import { INTEGRATION_DOCS_HTML } from './docs-integrations'
 
 type Summary = { id: string; from: string; to: string[]; subject: string; preview: string; received_at: string; is_read: boolean; is_draft?: boolean; has_attachment?: boolean; is_starred?: boolean; labels?: string[]; thread_id?: string | null }
 type Attachment = { part_id: string; blob_id: string; name: string; content_type: string; size: number; disposition?: string | null }
@@ -10,7 +11,7 @@ type Contact = { id: string; name: string; email: string }
 
 const app = document.querySelector<HTMLDivElement>('#app')!
 
-// Requests started by the inline script in index.html before this bundle loaded.
+// Requests started by /early.js before this bundle loaded.
 declare global { interface Window { __early?: Record<string, Promise<Response>> } }
 function takeEarly(path: string) {
   const p = window.__early?.[path]
@@ -131,9 +132,9 @@ const CAT_EYES_OPEN = `
   <path d="M84 216C86 228 84 238 80 244M116 216C114 228 116 238 120 244" stroke="#F7F7F2" stroke-width="2" fill="none" stroke-linecap="round" opacity=".55"/>
   <g class="cat-eyes">
   <path d="M70 92Q83 79 96 92Q83 103 70 92Z" fill="#B83232"/>
-  <path class="pupil" d="M83 82.5C81 87 81 97 83 101C85 97 85 87 83 82.5Z" fill="#16130F" style="transform-box:fill-box;transform-origin:center;"/>
+  <path class="pupil" d="M83 82.5C81 87 81 97 83 101C85 97 85 87 83 82.5Z" fill="#16130F"/>
   <path d="M104 92Q117 79 130 92Q117 103 104 92Z" fill="#B83232"/>
-  <path class="pupil" d="M117 82.5C115 87 115 97 117 101C119 97 119 87 117 82.5Z" fill="#16130F" style="transform-box:fill-box;transform-origin:center;"/>
+  <path class="pupil" d="M117 82.5C115 87 115 97 117 101C119 97 119 87 117 82.5Z" fill="#16130F"/>
   </g>`
 const CAT_EYES_SHUT = `<path d="M71 92Q83 99 95 92M105 92Q117 99 129 92" stroke="#B83232" stroke-width="3" fill="none" stroke-linecap="round"/>`
 
@@ -343,6 +344,23 @@ const readerSkeleton = () => h('div', { className: 'reader-skel', 'aria-busy': '
 const navItem = (href: string, ic: string, label: string, current = false, count?: HTMLElement) =>
   h('a', { href, className: 'nav-item', ...(current ? { 'aria-current': 'page' } : {}) }, icon(ic), h('span', { className: 'nav-label' }, label), ...(count ? [count] : []))
 const navSection = (label: string) => h('div', { className: 'nav-section' }, label)
+
+/** Account chip: opens the Mailboxes dialog. A button everywhere (not a
+ *  plain label) so the multi-mailbox UI is reachable from every page,
+ *  including on phones where the chip is icon-only (see styles.css). */
+const accountChip = (email: string) =>
+  h('button', { type: 'button', className: 'account-chip', title: email, onclick: () => { manageMailboxes().catch(() => toast('Could not load mailboxes. Try again.')) } }, icon('account'), h('span', { className: 'account-email' }, email))
+
+/** Bottom navigation for pages without the mail sidebar (Organize, DMARC,
+ *  Admin). Same destinations as the mailbox bottom bar; only shown on
+ *  phones (see styles.css), where those pages otherwise have no nav. */
+const mobileNav = (current: string, isAdmin: boolean) =>
+  h('nav', { className: 'mobile-nav', ariaLabel: 'Sections' },
+    navItem('#/', 'inbox', 'Mailbox', current === 'mail'),
+    ...(BRAND.hideTempInbox ? [] : [navItem('#/temp', 'timer', 'Temp', current === 'temp')]),
+    navItem('#/organize', 'filter', 'Organize', current === 'organize'),
+    navItem('#/dmarc', 'shield', 'DMARC', current === 'dmarc'),
+    ...(isAdmin ? [navItem('#/admin', 'account', 'Admin', current === 'admin')] : []))
 
 function emptyState(ic: string, title: string, text: string) {
   return h('div', { className: 'empty' }, h('span', { className: 'empty-art' }, icon(ic, 'icon icon-xl')), h('p', { className: 'empty-title' }, title), h('p', { className: 'empty-text' }, text))
@@ -792,8 +810,11 @@ function viewMeta(v: MailView): { label: string; icon: string; empty: [string, s
   }
 }
 
-/** Signed-in account, kept while switching folders so each switch skips two requests. `is_admin` only decides whether the Admin nav link shows; the server gates the admin endpoints. */
-let account: { email: string; mb: string; is_admin: boolean } | null = null
+/** A mailbox linked to this login, as the list endpoint returns it. */
+type LinkedMailbox = { id: string; email_address: string; is_primary: boolean; unlocked: boolean }
+
+/** Signed-in account, kept while switching folders so each switch skips two requests. `is_admin` only decides whether the Admin nav link shows; the server gates the admin endpoints. `boxes` is every mailbox linked to this login, primary first; `mb` is the active one. */
+let account: { email: string; mb: string; is_admin: boolean; boxes: LinkedMailbox[] } | null = null
 
 const sendErrors: Record<string, string> = {
   external_sending_disabled: 'Za sada se može slati samo na lokalne adrese.',
@@ -809,26 +830,12 @@ const sendErrors: Record<string, string> = {
 }
 
 // ----- toast + confirm -----
-function toast(text: string, action?: { label: string; run: () => void }) {
+function toast(text: string, action?: { label: string; run: () => void }, ms?: number) {
   document.querySelector('.toast')?.remove()
   const t = h('div', { className: 'toast', role: 'status' }, h('span', {}, text))
   if (action) t.append(h('button', { type: 'button', className: 'toast-action', onclick: () => { t.remove(); action.run() } }, action.label))
   document.body.append(t)
-  setTimeout(() => t.remove(), action ? 7000 : 4000)
-}
-
-/**
- * Warning toast for a send that delivered but left no copy in Sent
- * (`sent: true, sent_copy: false`). Unlike `toast` it stays until dismissed:
- * the user must not miss it and re-send the same message, which would
- * deliver it a second time. The action opens Sent so they can check.
- */
-function toastWarn(text: string, action?: { label: string; run: () => void }) {
-  document.querySelector('.toast')?.remove()
-  const t = h('div', { className: 'toast toast-warn', role: 'alert' }, icon('alert', 'icon icon-sm'), h('span', {}, text))
-  if (action) t.append(h('button', { type: 'button', className: 'toast-action', onclick: () => { t.remove(); action.run() } }, action.label))
-  t.append(h('button', { type: 'button', className: 'toast-dismiss', ariaLabel: 'Dismiss warning', onclick: () => t.remove() }, icon('close', 'icon icon-sm')))
-  document.body.append(t)
+  setTimeout(() => t.remove(), ms ?? (action ? 7000 : 4000))
 }
 
 function confirmDialog(title: string, text: string, confirmLabel: string): Promise<boolean> {
@@ -894,7 +901,7 @@ function choiceDialog(title: string, items: { label: string; icon: string; run: 
 
 // ----- composer -----
 type ComposeAttachmentIn = { name: string; content_type: string; data: string; size: number }
-type ComposeDraft = { draftId?: string; to?: string[]; cc?: string[]; bcc?: string[]; subject?: string; text?: string; inReplyTo?: string | null; references?: string[]; title?: string; attachments?: ComposeAttachmentIn[] }
+type ComposeDraft = { draftId?: string; to?: string[]; cc?: string[]; bcc?: string[]; subject?: string; text?: string; html?: string; inReplyTo?: string | null; references?: string[]; title?: string; attachments?: ComposeAttachmentIn[] }
 const MAX_COMPOSE_FILES = 5
 const MAX_COMPOSE_FILE_BYTES = 5_000_000
 const MAX_COMPOSE_TOTAL_BYTES = 10_000_000
@@ -921,6 +928,80 @@ function htmlToText(html: string) {
   return (doc.body.textContent ?? '').replace(/\n{3,}/g, '\n\n').trim()
 }
 const plainBody = (d: Detail) => (d.text_body ?? htmlToText(d.html_body ?? '')).trim()
+
+/** Plain text as simple HTML: escaped, one `<br>` per line break. */
+function textToHtml(text: string) {
+  return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/\n/g, '<br>')
+}
+
+type Signature = { text: string; html: string }
+const signatureCache = new Map<string, Signature>()
+async function loadSignature(base: string): Promise<Signature> {
+  const hit = signatureCache.get(base)
+  if (hit) return hit
+  try {
+    const sig = await api<Signature>(`${base}/signature`)
+    signatureCache.set(base, sig)
+    return sig
+  } catch { return { text: '', html: '' } }
+}
+
+const normWs = (s: string) => s.replace(/\s+/g, ' ').trim()
+/** Insert a signature into a fresh body, once: after the leading blank
+ * lines (the typing area) when there are any, else at the end behind a
+ * standard `-- ` divider. A body that already contains the signature
+ * (typed by hand, or reopened from a draft) is left alone. */
+function withSignature(text: string, sig: string): string {
+  const s = sig.trim()
+  if (!s || normWs(text).includes(normWs(s))) return text
+  const block = `-- \n${s}`
+  if (!text.trim()) return `\n\n${block}`
+  const lines = text.split('\n')
+  let lead = 0
+  while (lead < lines.length && lines[lead].trim() === '') lead++
+  if (lead === 0) return `${text}\n\n${block}`
+  return `${lines.slice(0, lead).join('\n')}\n${block}\n\n${lines.slice(lead).join('\n')}`
+}
+
+/** A small dependency-free rich-text editor: a contenteditable area with
+ * a formatting toolbar (bold, italic, underline, link, lists).
+ * Formatting runs through document.execCommand, which every browser
+ * still supports for these commands; the server sanitizes the HTML
+ * before it is stored or sent. Pastes land as plain text, so formatted
+ * content from elsewhere cannot smuggle in styles or tracking pixels. */
+function makeRichEditor(initialHtml: string, onInput: () => void) {
+  const ed = h('div', { className: 'compose-rich', contentEditable: 'true', ariaLabel: 'Message', spellcheck: true }) as HTMLDivElement
+  ed.innerHTML = initialHtml
+  ed.addEventListener('input', onInput)
+  ed.addEventListener('paste', (e) => {
+    e.preventDefault()
+    document.execCommand('insertText', false, e.clipboardData?.getData('text/plain') ?? '')
+  })
+  const tool = (label: string, cmd: string, arg?: string) => {
+    const b = h('button', { type: 'button', className: 'btn btn-ghost btn-sm rich-tool' }, label) as HTMLButtonElement
+    b.onclick = (e) => { e.preventDefault(); ed.focus(); document.execCommand(cmd, false, arg); onInput() }
+    return b
+  }
+  const link = h('button', { type: 'button', className: 'btn btn-ghost btn-sm rich-tool' }, 'Link') as HTMLButtonElement
+  link.onclick = async () => {
+    ed.focus()
+    await promptDialog({
+      title: 'Add link', label: 'Link address', confirm: 'Add link', hint: 'A web address or email address.',
+      submit: async (v) => {
+        const url = v.trim()
+        if (!/^(https?:\/\/|mailto:)/i.test(url)) return 'Use a web address starting with http:// or https://, or a mailto: address.'
+        document.execCommand('createLink', false, url)
+        onInput()
+        return null
+      },
+    })
+  }
+  const toolbar = h('div', { className: 'rich-toolbar', role: 'toolbar', ariaLabel: 'Formatting' },
+    tool('Bold', 'bold'), tool('Italic', 'italic'), tool('Underline', 'underline'), link,
+    tool('Bullets', 'insertUnorderedList'), tool('Numbered', 'insertOrderedList'))
+  const wrap = h('div', { className: 'rich-wrap' }, toolbar, ed)
+  return { wrap, el: ed, getHtml: () => ed.innerHTML, setHtml: (html: string) => { ed.innerHTML = html } }
+}
 
 function replyDraft(d: Detail, kind: 'reply' | 'all' | 'forward', me: string): ComposeDraft {
   const subject = d.subject || ''
@@ -1028,13 +1109,29 @@ function attachContactSuggest(f: { el: HTMLInputElement; row: HTMLDivElement }, 
   f.el.addEventListener('blur', close)
 }
 
-async function openComposer(base: string, d: ComposeDraft, onChange: () => void) {
+async function openComposer(base: string, d: ComposeDraft, onChange: () => void, onDiscard?: (id: string) => void) {
   if (closeComposer) await closeComposer()
   let draftId = d.draftId
   let dirty = false
   let saving: Promise<void> | null = null
   let timer = 0
   let closed = false
+
+  // The mailbox signature is appended once, at open, behind the typing
+  // area. The fetch races a short timeout so a slow server never blocks
+  // opening the composer; the cache makes later opens instant.
+  const sig = await Promise.race([
+    loadSignature(base),
+    new Promise<Signature>((r) => setTimeout(() => r({ text: '', html: '' }), 1500)),
+  ])
+  // Plain text stays the default: HTML mode opens only for a draft that
+  // already holds HTML. Switching modes converts the body in place.
+  let htmlMode = !!d.html
+  const rawText = d.text ?? ''
+  const initialText = withSignature(rawText, sig.text)
+  const sigInserted = initialText !== rawText
+  let initialHtml = d.html ?? textToHtml(initialText)
+  if (sigInserted) initialHtml = initialHtml.replace('-- <br>', '<hr>')
 
   const input = (id: string, label: string, value: string, type = 'text') => {
     const el = h('input', { id, type, value, autocomplete: type === 'email' ? 'email' : 'off', spellcheck: type !== 'email' }) as HTMLInputElement
@@ -1048,7 +1145,31 @@ async function openComposer(base: string, d: ComposeDraft, onChange: () => void)
   const cc = input('c-cc', 'Cc', (d.cc ?? []).join(', '), 'email')
   const bcc = input('c-bcc', 'Bcc', (d.bcc ?? []).join(', '), 'email')
   const subject = input('c-subject', 'Subject', d.subject ?? '')
-  const body = h('textarea', { className: 'compose-body', ariaLabel: 'Message', value: d.text ?? '', placeholder: 'Write your message…' }) as HTMLTextAreaElement
+  const body = h('textarea', { className: 'compose-body', ariaLabel: 'Message', value: initialText, placeholder: 'Write your message…' }) as HTMLTextAreaElement
+  const rich = makeRichEditor(initialHtml, () => changed())
+  const plainBtn = h('button', { type: 'button', className: 'btn btn-ghost btn-sm', 'aria-pressed': String(!htmlMode) }, 'Plain') as HTMLButtonElement
+  const richBtn = h('button', { type: 'button', className: 'btn btn-ghost btn-sm', 'aria-pressed': String(htmlMode) }, 'Rich') as HTMLButtonElement
+  const setMode = (richMode: boolean) => {
+    if (richMode === htmlMode) return
+    htmlMode = richMode
+    if (richMode) {
+      let html = textToHtml(body.value)
+      if (sig.text.trim() && normWs(body.value).includes(normWs(sig.text))) html = html.replace('-- <br>', '<hr>')
+      rich.setHtml(html)
+    } else {
+      body.value = htmlToText(rich.getHtml())
+    }
+    body.hidden = richMode
+    rich.wrap.hidden = !richMode
+    plainBtn.setAttribute('aria-pressed', String(!richMode))
+    richBtn.setAttribute('aria-pressed', String(richMode))
+    changed()
+  }
+  plainBtn.onclick = () => setMode(false)
+  richBtn.onclick = () => setMode(true)
+  const modeRow = h('div', { className: 'compose-mode', role: 'group', ariaLabel: 'Message format' }, plainBtn, richBtn)
+  body.hidden = htmlMode
+  rich.wrap.hidden = !htmlMode
   const showCc = !!(d.cc?.length || d.bcc?.length)
   cc.row.hidden = bcc.row.hidden = !showCc
   const ccToggle = h('button', { type: 'button', className: 'linklike cc-toggle', hidden: showCc }, 'Cc / Bcc')
@@ -1108,24 +1229,37 @@ async function openComposer(base: string, d: ComposeDraft, onChange: () => void)
 
   const status = h('span', { className: 'compose-status', 'aria-live': 'polite' })
   const error = h('div', { className: 'form-error', role: 'alert' })
+  // With several mailboxes linked, say which one this sends from. With
+  // one mailbox the composer reads exactly as before.
+  const fromLine = (account?.boxes.length ?? 0) > 1
+    ? h('p', { className: 'compose-from' }, `From: ${activeBox()?.email_address ?? account?.email ?? ''}`)
+    : null
   const send = h('button', { type: 'button', className: 'btn btn-primary' }, icon('send'), h('span', { className: 'btn-label' }, 'Send')) as HTMLButtonElement
   const discard = btn('btn btn-ghost btn-icon-sm', 'Discard draft', 'trash')
   const closeBtn = btn('btn btn-ghost btn-icon-sm', 'Close (saves draft)', 'close')
   const panel = h('section', { className: 'composer', role: 'dialog', ariaLabel: d.title ?? 'New message' },
     h('header', { className: 'composer-head' }, h('h2', {}, d.title ?? 'New message'), status, closeBtn),
-    h('div', { className: 'composer-fields' }, to.row, to.err, cc.row, cc.err, bcc.row, bcc.err, subject.row),
+    h('div', { className: 'composer-fields' }, ...(fromLine ? [fromLine] : []), to.row, to.err, cc.row, cc.err, bcc.row, bcc.err, subject.row),
     attachBox,
+    modeRow,
+    rich.wrap,
     body,
     error,
     h('footer', { className: 'composer-foot' }, send, h('span', { className: 'compose-hint' }, 'Ctrl + Enter to send'), discard))
 
-  const payload = () => ({
-    to: splitAddrs(to.el.value), cc: splitAddrs(cc.el.value), bcc: splitAddrs(bcc.el.value),
-    subject: subject.el.value.replace(/[\r\n]+/g, ' '), text: body.value,
-    in_reply_to: d.inReplyTo ?? null, references: d.references ?? [], draft_id: draftId ?? null,
-    attachments: atts.map(({ name, content_type, data }) => ({ name, content_type, data })),
-  })
-  const isEmpty = () => !to.el.value.trim() && !cc.el.value.trim() && !bcc.el.value.trim() && !subject.el.value.trim() && !body.value.trim() && !atts.length
+  /** The body text in the current mode: the editor HTML rendered as
+   * plain text, or the textarea value. */
+  const currentText = () => (htmlMode ? htmlToText(rich.getHtml()) : body.value)
+  const payload = () => {
+    const p = {
+      to: splitAddrs(to.el.value), cc: splitAddrs(cc.el.value), bcc: splitAddrs(bcc.el.value),
+      subject: subject.el.value.replace(/[\r\n]+/g, ' '), text: currentText(),
+      in_reply_to: d.inReplyTo ?? null, references: d.references ?? [], draft_id: draftId ?? null,
+      attachments: atts.map(({ name, content_type, data }) => ({ name, content_type, data })),
+    }
+    return htmlMode ? { ...p, html: rich.getHtml() } : p
+  }
+  const isEmpty = () => !to.el.value.trim() && !cc.el.value.trim() && !bcc.el.value.trim() && !subject.el.value.trim() && !currentText().trim() && !atts.length
 
   const save = async () => {
     clearTimeout(timer)
@@ -1166,7 +1300,7 @@ async function openComposer(base: string, d: ComposeDraft, onChange: () => void)
     closed = true; closeComposer = null
     document.removeEventListener('keydown', onKey)
     panel.remove()
-    if (id) { await api(`${base}/messages/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {}); onChange() }
+    if (id) { await api(`${base}/messages/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {}); onDiscard?.(id); onChange() }
     toast('Draft discarded')
   }
 
@@ -1185,16 +1319,21 @@ async function openComposer(base: string, d: ComposeDraft, onChange: () => void)
     if (saving) await saving
     const restore = busy(send, 'Sending…')
     try {
-      const r = await api<{ sent: boolean; sent_copy: boolean }>(`${base}/send`, { method: 'POST', body: JSON.stringify({ ...p, draft_id: draftId ?? null }) })
+      const r = await api<{ pending: boolean; id: string; send_at: string }>(`${base}/send`, { method: 'POST', body: JSON.stringify({ ...p, draft_id: draftId ?? null }) })
       closed = true; closeComposer = null
       document.removeEventListener('keydown', onKey)
       panel.classList.add('is-closing')
       setTimeout(() => panel.remove(), 160)
-      if (r.sent_copy === false) {
-        toastWarn('Message sent, but the copy wasn’t saved in Sent. Don’t send it again — the recipient already got it.', { label: 'Check Sent', run: () => { location.hash = '#/sent' } })
-      } else {
-        toast('Message sent')
-      }
+      // The send waits out a 10 second undo window on the server; the
+      // toast lives exactly that long. Undo cancels the queued send, and
+      // the draft stays in Drafts. Past the window the message is already
+      // on its way, so Undo reports that instead.
+      toast('Sending message…', { label: 'Undo', run: async () => {
+        try {
+          await api(`${base}/pending-sends/${encodeURIComponent(r.id)}`, { method: 'DELETE' })
+          toast('Send cancelled')
+        } catch { toast('Already sent') }
+      } }, 10000)
       onChange()
     } catch (err) {
       restore()
@@ -1210,8 +1349,23 @@ async function openComposer(base: string, d: ComposeDraft, onChange: () => void)
   }
   document.addEventListener('keydown', onKey)
   document.body.append(panel)
-  ;(d.to?.length ? (d.subject ? body : subject.el) : to.el).focus()
-  if (d.to?.length && d.subject) body.setSelectionRange(0, 0)
+  const focusEl = d.to?.length ? (d.subject ? (htmlMode ? rich.el : body) : subject.el) : to.el
+  focusEl.focus()
+  // The typing area is the blank lines at the top (a reply, or a fresh
+  // message with a signature below it): start the caret there. Setting
+  // the selection now persists until the user clicks or tabs in.
+  if (initialText.startsWith('\n')) {
+    if (htmlMode) {
+      const range = document.createRange()
+      range.selectNodeContents(rich.el)
+      range.collapse(true)
+      const sel = window.getSelection()
+      sel?.removeAllRanges()
+      sel?.addRange(range)
+    } else {
+      body.setSelectionRange(0, 0)
+    }
+  }
 }
 
 // ----- mailbox view -----
@@ -1219,11 +1373,133 @@ async function ensureAccount() {
   if (!account) {
     const [session, { mailboxes }] = await Promise.all([
       api<{ email: string; is_admin?: boolean }>('/api/v1/session'),
-      api<{ mailboxes: { id: string }[] }>('/api/v1/mailboxes'),
+      api<{ mailboxes: LinkedMailbox[] }>('/api/v1/mailboxes'),
     ])
-    account = { email: session.email, mb: mailboxes[0]?.id ?? '', is_admin: session.is_admin === true }
+    account = { email: session.email, mb: mailboxes[0]?.id ?? '', is_admin: session.is_admin === true, boxes: mailboxes }
   }
   return account
+}
+
+/** Re-reads the linked mailboxes from the server (after link/unlink/unlock). If the active mailbox is gone, falls back to the first one. */
+async function refreshBoxes() {
+  if (!account) return
+  const { mailboxes } = await api<{ mailboxes: LinkedMailbox[] }>('/api/v1/mailboxes')
+  account.boxes = mailboxes
+  if (!mailboxes.some((b) => b.id === account!.mb)) account.mb = mailboxes[0]?.id ?? ''
+}
+
+const activeBox = () => account?.boxes.find((b) => b.id === account!.mb)
+
+/** Makes `id` the active mailbox everywhere: closes the live stream and the composer, drops the cached lists and folders, and re-renders the current view. */
+async function switchMailbox(id: string) {
+  if (!account || account.mb === id) return
+  account.mb = id
+  await reswitch()
+}
+
+/** Drops the live stream, the composer and the cached lists, then re-renders the current view for the mailbox `account.mb` already points at. */
+async function reswitch() {
+  mailStream?.close(); mailStream = null
+  clearMailCache()
+  org = { folders: [], labels: [] }
+  await closeComposer?.()
+  route()
+}
+
+const mailboxErrors: Record<string, string> = {
+  invalid_credentials: 'The email or password is wrong. Check them and try again.',
+  mailbox_already_linked: `That mailbox is already linked to an ${BRAND.name} account.`,
+  invalid_request: 'Enter a valid email address and a password.',
+  already_unlocked: 'That mailbox is already unlocked.',
+  cannot_unlink_primary: 'The primary mailbox cannot be unlinked.',
+  mailbox_has_aliases: 'This mailbox still has aliases. Remove its aliases in Organize first, then unlink it.',
+  not_found: 'It no longer exists. Reload the page and try again.',
+  mail_server_error: errorText.mail_server_error,
+  mail_server_unavailable: errorText.mail_server_unavailable,
+  network: errorText.network,
+}
+const mailboxError = (err: unknown) => mailboxErrors[(err as HttpError).code] ?? 'Something went wrong. Try again.'
+
+/** Mailbox switcher dialog: switch, unlock, unlink, and add a mailbox. A locked mailbox asks for its password here; a wrong password shows inline and never signs the user out. */
+async function manageMailboxes() {
+  if (!account) return
+  await refreshBoxes()
+  const list = h('div', { className: 'mailbox-list' })
+  const err = h('p', { className: 'field-error', role: 'alert' })
+  const emailInput = h('input', { type: 'email', autocomplete: 'username', spellcheck: false, placeholder: 'name@example.com', 'aria-label': 'Mailbox email' }) as HTMLInputElement
+  const passInput = h('input', { type: 'password', autocomplete: 'current-password', placeholder: 'Mailbox password', 'aria-label': 'Mailbox password' }) as HTMLInputElement
+  const addBtn = h('button', { type: 'button', className: 'btn btn-primary' }, h('span', { className: 'btn-label' }, 'Add mailbox')) as HTMLButtonElement
+  const closeBtn = h('button', { type: 'button', className: 'btn btn-secondary' }, h('span', { className: 'btn-label' }, 'Close'))
+  const d = h('dialog', { className: 'confirm mailbox-dialog' },
+    h('h2', {}, 'Mailboxes'),
+    h('p', { className: 'muted' }, 'Switch between your linked mailboxes, or add another one.'),
+    list,
+    h('div', { className: 'mailbox-add' },
+      h('div', { className: 'field' }, h('label', {}, 'Add a mailbox'), emailInput, passInput, err),
+      h('div', { className: 'confirm-actions' }, addBtn)),
+    h('div', { className: 'confirm-actions' }, closeBtn)) as HTMLDialogElement
+  const done = () => { d.close(); d.remove() }
+  closeBtn.onclick = done
+  d.addEventListener('cancel', (e) => { e.preventDefault(); done() })
+  const draw = () => {
+    const boxes = account!.boxes
+    list.replaceChildren(...boxes.map((b) => {
+      const active = b.id === account!.mb
+      const tagText = active ? 'Active' : b.is_primary ? 'Primary' : b.unlocked ? '' : 'Locked'
+      const row = h('div', { className: 'mailbox-row' },
+        icon('mail', 'icon'), h('span', { className: 'mailbox-email', title: b.email_address }, b.email_address),
+        ...(tagText ? [h('span', { className: 'mailbox-tag' }, tagText)] : []))
+      const unlockErr = h('p', { className: 'field-error', role: 'alert' })
+      if (!b.unlocked) {
+        const pw = h('input', { type: 'password', autocomplete: 'current-password', placeholder: 'Password for this mailbox', 'aria-label': `Password for ${b.email_address}` }) as HTMLInputElement
+        const unlockBtn = h('button', { type: 'button', className: 'btn btn-secondary btn-sm' }, h('span', { className: 'btn-label' }, 'Unlock')) as HTMLButtonElement
+        unlockBtn.onclick = async () => {
+          const restore = busy(unlockBtn, 'Unlocking…')
+          try {
+            await api(`/api/v1/mailboxes/${encodeURIComponent(b.id)}/unlock`, { method: 'POST', body: JSON.stringify({ password: pw.value }) })
+            await refreshBoxes(); draw()
+          } catch (e) { restore(); unlockErr.textContent = mailboxError(e); pw.setAttribute('aria-invalid', 'true'); pw.focus() }
+        }
+        pw.oninput = () => { unlockErr.textContent = ''; pw.removeAttribute('aria-invalid') }
+        row.append(h('div', { className: 'mailbox-unlock' }, pw, unlockBtn, unlockErr))
+      } else if (!active) {
+        const switchBtn = h('button', { type: 'button', className: 'btn btn-secondary btn-sm' }, h('span', { className: 'btn-label' }, 'Switch')) as HTMLButtonElement
+        switchBtn.onclick = async () => { done(); await switchMailbox(b.id) }
+        row.append(switchBtn)
+      }
+      if (!b.is_primary) {
+        const unlinkBtn = h('button', { type: 'button', className: 'btn btn-ghost btn-sm' }, h('span', { className: 'btn-label' }, 'Unlink')) as HTMLButtonElement
+        unlinkBtn.onclick = async () => {
+          const ok = await confirmDialog(`Unlink ${b.email_address}?`, `Only the ${BRAND.name}-side data for this mailbox is removed. Mail on the server stays untouched.`, 'Unlink')
+          if (!ok) return
+          try {
+            await api(`/api/v1/mailboxes/${encodeURIComponent(b.id)}/unlink`, { method: 'POST' })
+            const wasActive = b.id === account!.mb
+            await refreshBoxes()
+            // refreshBoxes already moved `mb` to the first box; the
+            // stream, composer and caches still point at the old one.
+            if (wasActive) { done(); await reswitch(); return }
+            draw()
+          } catch (e) { err.textContent = mailboxError(e) }
+        }
+        row.append(unlinkBtn)
+      }
+      return row
+    }))
+  }
+  addBtn.onclick = async () => {
+    const restore = busy(addBtn, 'Adding…')
+    try {
+      await api('/api/v1/mailboxes/link', { method: 'POST', body: JSON.stringify({ email: emailInput.value, password: passInput.value }) })
+      restore()
+      await refreshBoxes(); draw()
+      emailInput.value = ''; passInput.value = ''; err.textContent = ''
+      toast('Mailbox added')
+    } catch (e) { restore(); err.textContent = mailboxError(e); emailInput.setAttribute('aria-invalid', 'true'); emailInput.focus() }
+  }
+  draw()
+  document.body.append(d)
+  d.showModal()
 }
 
 /** Refreshes `org` (folders with counts + labels). Returns the folder list. */
@@ -1286,6 +1562,9 @@ const orgErrors: Record<string, string> = {
   invalid_contact_email: 'Enter a valid email address.',
   contact_exists: 'A contact with this email already exists.',
   too_many_contacts: 'You’ve reached the limit of 500 contacts.',
+  aliases_unavailable: 'Alias management is not configured on this server.',
+  alias_taken: 'That address is already in use.',
+  alias_limit_reached: 'You’ve reached the limit of 20 aliases.',
   not_found: 'It no longer exists. Reload the page and try again.',
   mail_server_unavailable: errorText.mail_server_unavailable,
   mail_server_error: errorText.mail_server_error,
@@ -1317,6 +1596,9 @@ const newFolderDialog = (base: string) => promptDialog({
 
 async function renderMailbox(view: MailView = { kind: 'role', role: 'inbox' }) {
   const { email, mb, is_admin } = await ensureAccount()
+  // The chip shows the active mailbox, and opens the switcher. With one
+  // mailbox linked it reads exactly as before.
+  const activeEmail = activeBox()?.email_address ?? email
   const folder = view.kind === 'role' ? view.role : null
   const key = viewKey(view)
   let meta = viewMeta(view)
@@ -1348,7 +1630,7 @@ async function renderMailbox(view: MailView = { kind: 'role', role: 'inbox' }) {
   const title = h('h2', { className: 'pane-title' }, meta.label)
   const nav = orgNav(key)
 
-  const compose = (d: ComposeDraft = {}) => { if (mb) openComposer(base, d, onMutate) }
+  const compose = (d: ComposeDraft = {}) => { if (mb) openComposer(base, d, onMutate, (id) => dropThreadsWith(id)) }
   const composeBtn = btn('btn btn-primary compose-btn', 'Compose', 'pen', { onclick: () => compose() })
   const fab = btn('btn btn-primary fab', 'Compose', 'pen', { onclick: () => compose() })
 
@@ -1361,13 +1643,20 @@ async function renderMailbox(view: MailView = { kind: 'role', role: 'inbox' }) {
       searchTimer = window.setTimeout(() => { void load() }, 300)
     }),
     h('div', { className: 'topbar-right' }, synced,
-      h('span', { className: 'account-chip', title: email }, icon('account'), h('span', { className: 'account-email' }, email)),
+      accountChip(activeEmail),
       logout))
 
   const folderTabs = h('nav', { className: 'folder-tabs', ariaLabel: 'Folders' }, ...FOLDERS.map((f) =>
     h('a', { href: folderHash(f.role), className: 'folder-tab', ...(f.role === folder ? { 'aria-current': 'page' } : {}) }, f.label, tabCounts.get(f.role)!)), nav.tabs)
 
   const idle = () => emptyState('mail', 'No message selected', 'Choose a message from the list to read it here.')
+  // Phone bottom-bar items: the sidebar becomes a fixed bottom bar on
+  // phones, and these classes order it Mail, Temp, Organize, DMARC, Admin
+  // (same as mobileNav). The Organize item is phone-only.
+  const dmarcNav = navItem('#/dmarc', 'shield', 'DMARC reports'); dmarcNav.classList.add('nav-dmarc')
+  const tempNav = navItem('#/temp', 'timer', 'Temporary inbox'); tempNav.classList.add('nav-temp')
+  const orgNavItem = navItem('#/organize', 'filter', 'Organize'); orgNavItem.classList.add('nav-organize')
+  const adminNav = navItem('#/admin', 'account', 'Admin'); adminNav.classList.add('nav-admin')
   const ui = mailShell({
     topbar,
     nav: [
@@ -1380,10 +1669,11 @@ async function renderMailbox(view: MailView = { kind: 'role', role: 'inbox' }) {
       }),
       nav.starred,
       nav.sidebar,
-      navItem('#/dmarc', 'shield', 'DMARC reports'),
+      dmarcNav,
       h('a', { href: viewHash(view), className: 'nav-item nav-mail', 'aria-current': 'page' }, icon('mail'), h('span', { className: 'nav-label' }, 'Mail')),
-      ...(BRAND.hideTempInbox ? [] : [navSection('Temporary'), navItem('#/temp', 'timer', 'Temporary inbox')]),
-      ...(is_admin ? [navSection('Admin'), navItem('#/admin', 'account', 'Admin')] : []),
+      ...(BRAND.hideTempInbox ? [] : [navSection('Temporary'), tempNav]),
+      orgNavItem,
+      ...(is_admin ? [navSection('Admin'), adminNav] : []),
       footerLinks('sidebar-footer'),
     ],
     listTop: [h('header', { className: 'pane-head' }, title, unreadChip, refresh), folderTabs],
@@ -1416,6 +1706,15 @@ async function renderMailbox(view: MailView = { kind: 'role', role: 'inbox' }) {
     draw()
   }
   const keepLocal = () => { writeListCache(email, mb, key, all); draw() }
+
+  /** Mirror a mutation onto the Summary in `all`. A message opened
+   * from a fetched thread is a Detail, not the Summary the thread row
+   * is drawn from, so mutating it alone leaves the row (unread dot,
+   * star) and the unread count stale until the next reload. */
+  const syncSummary = (id: string, patch: Partial<Summary>) => {
+    const s = all.find((x) => x.id === id)
+    if (s) Object.assign(s, patch)
+  }
 
   /** Where messages in this view live, for Undo. Starred/label views span folders, so they have none. */
   const here: MoveTarget | null = view.kind === 'role' ? { folder: view.role } : view.kind === 'folder' ? { folder_id: view.id } : null
@@ -1458,6 +1757,7 @@ async function renderMailbox(view: MailView = { kind: 'role', role: 'inbox' }) {
   const toggleStar = async (m: Summary) => {
     const on = !m.is_starred
     m.is_starred = on
+    syncSummary(m.id, { is_starred: on })
     if (view.kind === 'starred' && !on) removeLocal(m.id)
     else keepLocal()
     try {
@@ -1507,12 +1807,14 @@ async function renderMailbox(view: MailView = { kind: 'role', role: 'inbox' }) {
   const deleteForever = async (m: Summary) => {
     if (!(await confirmDialog('Delete forever?', 'This message will be permanently deleted. This can’t be undone.', 'Delete forever'))) return
     removeLocal(m.id)
+    dropThreadsWith(m.id)
     try { await api(url(m.id), { method: 'DELETE' }); messageCache.delete(url(m.id)); toast('Message deleted forever'); loadFolders() }
     catch { toast('Could not delete the message.'); load() }
   }
 
   const markUnread = async (m: Summary) => {
     m.is_read = false
+    syncSummary(m.id, { is_read: false })
     current = ''
     ui.hide(idle())
     draw()
@@ -1565,7 +1867,7 @@ async function renderMailbox(view: MailView = { kind: 'role', role: 'inbox' }) {
         const buf = await res.arrayBuffer()
         attachments.push({ name: a.name, content_type: a.content_type, data: bufToBase64(buf), size: buf.byteLength })
       }
-      compose({ title: 'Draft', draftId: m.id, to: d.to.map(emailOf), cc: (d.cc ?? []).map(emailOf), subject: d.subject, text: d.text_body ?? '', attachments })
+      compose({ title: 'Draft', draftId: m.id, to: d.to.map(emailOf), cc: (d.cc ?? []).map(emailOf), subject: d.subject, text: d.text_body ?? '', html: d.html_body ?? undefined, attachments })
     } catch { toast('Could not open the draft.') }
   }
 
@@ -1579,12 +1881,34 @@ async function renderMailbox(view: MailView = { kind: 'role', role: 'inbox' }) {
   /** Opened threads and their fetched details, kept across redraws. */
   const expandedThreads = new Set<string>()
   const threadDetails = new Map<string, ThreadDetail>()
+  /** In-flight thread fetches, so collapsing and re-expanding a row
+   * while its fetch is still running does not start a second one. */
+  const threadFetches = new Map<string, Promise<{ thread: ThreadDetail }>>()
+  /** Drop every cached thread holding `id`: after a delete (or a
+   * discarded draft) the cached detail would otherwise keep showing
+   * a message that no longer exists. */
+  const dropThreadsWith = (id: string) => {
+    for (const [tid, t] of threadDetails) {
+      if (t.messages.some((d) => d.id === id)) threadDetails.delete(tid)
+    }
+  }
 
   const openFromList = (m: Summary, i: number, wasUnread: boolean, total: number) => {
-    if (folder === 'drafts' || m.is_draft) return void openDraft(m)
+    // A draft opens in the composer only when it really is one: the
+    // $draft keyword, or listed in this Drafts folder. A thread fetch
+    // is account-wide, so an expanded Drafts conversation can also
+    // hold the original message — opening that in the composer would
+    // let an autosave destroy it (the server refuses non-draft ids
+    // too, but the composer must never offer the edit).
+    const isDraft = m.is_draft || (folder === 'drafts' && all.some((s) => s.id === m.id))
+    if (isDraft) return void openDraft(m)
     if (wasUnread) {
-      writeListCache(email, mb, key, all)
-      api(`${url(m.id)}/seen`, { method: 'POST', body: JSON.stringify({ seen: true }) }).then(loadFolders, () => {})
+      api(`${url(m.id)}/seen`, { method: 'POST', body: JSON.stringify({ seen: true }) }).then(() => {
+        syncSummary(m.id, { is_read: true })
+        writeListCache(email, mb, key, all)
+        loadFolders()
+        draw()
+      }, () => {})
     }
     current = m.id
     draw()
@@ -1596,24 +1920,29 @@ async function renderMailbox(view: MailView = { kind: 'role', role: 'inbox' }) {
     if (expandedThreads.has(g.id)) { expandedThreads.delete(g.id); draw(); return }
     expandedThreads.add(g.id)
     draw()
-    // A one-message thread needs no fetch: the loaded summary is the
-    // whole conversation. Larger threads fetch once and cache.
-    if (g.count > 1 && !threadDetails.has(g.id) && !g.id.startsWith('msg:')) {
-      api<{ thread: ThreadDetail }>(`${base}/threads/${encodeURIComponent(g.id)}`)
-        .then(({ thread }) => {
-          threadDetails.set(g.id, thread)
-          // Seed the message cache so opening a message in the thread
-          // needs no second fetch.
-          for (const d of thread.messages) {
-            const u = url(d.id)
-            if (!messageCache.has(u)) {
-              while (messageCache.size >= MESSAGE_CACHE_MAX) messageCache.delete(messageCache.keys().next().value!)
-              messageCache.set(u, { at: Date.now(), p: Promise.resolve({ message: d }) })
-            }
+    // The loaded page's count is only a lower bound: a thread's other
+    // messages may sit on later pages or in other folders, so a count
+    // of one on this page does not prove the thread is a singleton.
+    // Expand always fetches a real thread id once and caches it.
+    if (!threadDetails.has(g.id) && !g.id.startsWith('msg:') && !threadFetches.has(g.id)) {
+      const p = api<{ thread: ThreadDetail }>(`${base}/threads/${encodeURIComponent(g.id)}`)
+      threadFetches.set(g.id, p)
+      p.then(({ thread }) => {
+        threadDetails.set(g.id, thread)
+        // Seed the message cache so opening a message in the thread
+        // needs no second fetch.
+        for (const d of thread.messages) {
+          const u = url(d.id)
+          if (!messageCache.has(u)) {
+            while (messageCache.size >= MESSAGE_CACHE_MAX) messageCache.delete(messageCache.keys().next().value!)
+            messageCache.set(u, { at: Date.now(), p: Promise.resolve({ message: d }) })
           }
-          draw()
-        })
-        .catch(() => { toast('Could not load this conversation.') })
+        }
+        draw()
+      }).catch((err) => {
+        if ((err as HttpError).status === 401) { signOut(); renderLogin(); return }
+        toast('Could not load this conversation.')
+      }).finally(() => { threadFetches.delete(g.id) })
     }
   }
 
@@ -1740,6 +2069,10 @@ function describeFilter(f: FilterRule) {
   return `If ${field} contains “${f.value}”, ${then}`
 }
 
+// ---------- Aliases and catch-all ----------
+type MailAlias = { id: string; address: string; mailbox_id: string; enabled: boolean; created_at: string }
+type CatchAll = { domain: string; target_address: string | null; enabled: boolean }
+
 async function renderOrganize() {
   const { email, mb } = await ensureAccount()
   const base = `/api/v1/mailboxes/${mb}`
@@ -1748,7 +2081,7 @@ async function renderOrganize() {
 
   const back = h('a', { href: '#/', className: 'btn btn-ghost btn-sm' }, icon('back'), h('span', { className: 'btn-label' }, 'Back to mail'))
   const topbar = h('header', { className: 'topbar organize-top' }, brand(location.hostname), back,
-    h('div', { className: 'topbar-right' }, h('span', { className: 'account-chip', title: email }, icon('account'), h('span', { className: 'account-email' }, email))))
+    h('div', { className: 'topbar-right' }, accountChip(email)))
   const folderList = h('ul', { className: 'org-list' })
   const labelList = h('ul', { className: 'org-list' })
   const filterList = h('ul', { className: 'org-list' })
@@ -1941,6 +2274,458 @@ async function renderOrganize() {
 
   const section = (heading: string, text: string, list: HTMLElement, ...extra: HTMLElement[]) =>
     h('section', { className: 'org-section' }, h('h2', {}, heading), h('p', { className: 'muted' }, text), list, ...extra)
+
+  // Signature: the sign-off the composer appends to new messages. The
+  // editor has the same plain/rich modes as the composer; saving one
+  // form derives the other on the server.
+  const sigText = h('textarea', { className: 'sig-text', ariaLabel: 'Signature (plain text)', placeholder: 'Best regards,\nAda' }) as HTMLTextAreaElement
+  const sigRich = makeRichEditor('', () => { sigStatus.textContent = '' })
+  let sigHtmlMode = false
+  const sigPlainBtn = h('button', { type: 'button', className: 'btn btn-ghost btn-sm', 'aria-pressed': 'true' }, 'Plain') as HTMLButtonElement
+  const sigRichBtn = h('button', { type: 'button', className: 'btn btn-ghost btn-sm', 'aria-pressed': 'false' }, 'Rich') as HTMLButtonElement
+  const setSigMode = (richMode: boolean) => {
+    if (richMode === sigHtmlMode) return
+    sigHtmlMode = richMode
+    if (richMode) sigRich.setHtml(textToHtml(sigText.value))
+    else sigText.value = htmlToText(sigRich.getHtml())
+    sigText.hidden = richMode
+    sigRich.wrap.hidden = !richMode
+    sigPlainBtn.setAttribute('aria-pressed', String(!richMode))
+    sigRichBtn.setAttribute('aria-pressed', String(richMode))
+  }
+  sigPlainBtn.onclick = () => setSigMode(false)
+  sigRichBtn.onclick = () => setSigMode(true)
+  sigRich.wrap.hidden = true
+  const sigStatus = h('span', { className: 'compose-status' })
+  const sigError = h('div', { className: 'form-error', role: 'alert' })
+  const sigSave = h('button', { type: 'button', className: 'btn btn-primary' }, icon('plus'), h('span', { className: 'btn-label' }, 'Save signature')) as HTMLButtonElement
+  sigSave.onclick = async () => {
+    sigError.replaceChildren()
+    const restore = busy(sigSave, 'Saving…')
+    try {
+      const saved = await api<Signature>(`${base}/signature`, {
+        method: 'PUT',
+        body: JSON.stringify(sigHtmlMode ? { text: '', html: sigRich.getHtml() } : { text: sigText.value, html: '' }),
+      })
+      signatureCache.set(base, saved)
+      sigText.value = saved.text
+      sigRich.setHtml(saved.html)
+      restore()
+      sigStatus.textContent = 'Saved'
+      toast('Signature saved')
+    } catch (err) {
+      restore()
+      if ((err as HttpError).status === 401) { account = null; return renderLogin() }
+      sigError.replaceChildren(icon('alert'), h('span', {}, orgError(err)))
+    }
+  }
+  const sigModeRow = h('div', { className: 'compose-mode', role: 'group', ariaLabel: 'Signature format' }, sigPlainBtn, sigRichBtn)
+  const sigBox = h('div', { className: 'sig-editor' }, sigModeRow, sigRich.wrap, sigText, sigError)
+  // ---------- Aliases ----------
+  let aliases: MailAlias[] = []
+  let aliasesAvailable = true
+  const boxes = () => account?.boxes ?? []
+  const aliasList = h('ul', { className: 'org-list' })
+  const aliasLocal = h('input', { className: 'input', type: 'text', placeholder: 'name', autocomplete: 'off', 'aria-label': 'Alias name' }) as HTMLInputElement
+  const aliasMailbox = h('select', { className: 'input', 'aria-label': 'Deliver into mailbox' }) as HTMLSelectElement
+  const aliasHint = h('p', { className: 'muted' }, 'Mail to the alias lands in the selected mailbox.')
+  const aliasAdd = btn('btn btn-primary btn-sm', 'Add alias', 'plus') as HTMLButtonElement
+  const aliasForm = h('div', { className: 'org-form-row' }, aliasLocal,
+    h('span', { className: 'muted' }, '@'), aliasMailbox, aliasAdd)
+  const aliasSection = section('Aliases', 'Extra addresses on your own domains that deliver into one of your mailboxes.', aliasList, aliasForm, aliasHint)
+  const drawAliases = () => {
+    aliasForm.style.display = aliasesAvailable ? '' : 'none'
+    aliasHint.style.display = aliasesAvailable ? '' : 'none'
+    const keepMailbox = aliasMailbox.value
+    aliasMailbox.replaceChildren(...boxes().map(b => h('option', { value: b.id }, b.email_address)))
+    if (keepMailbox && boxes().some(b => b.id === keepMailbox)) aliasMailbox.value = keepMailbox
+    if (!aliasesAvailable) {
+      aliasList.replaceChildren(h('li', { className: 'muted' }, 'Alias management is not configured on this server.'))
+      return
+    }
+    const rows: Node[] = aliases.map(a => {
+      const mb = boxes().find(b => b.id === a.mailbox_id)
+      const del = btn('btn btn-ghost btn-sm danger', 'Delete', 'trash') as HTMLButtonElement
+      del.addEventListener('click', async () => {
+        if (!await confirmDialog('Delete alias', `Delete ${a.address}? This alias's route is removed. If the domain has a catch-all enabled, mail to it may still be delivered to the catch-all mailbox.`, 'Delete alias')) return
+        const restore = busy(del, 'Deleting…')
+        try {
+          await api(`/api/v1/aliases/${a.id}`, { method: 'DELETE' })
+          toast('Alias deleted')
+          await loadAliases()
+        } catch (err) { toast(orgError(err)) } finally { restore() }
+      })
+      return h('li', { className: 'org-item' },
+        h('span', { className: 'org-item-title' }, a.address),
+        h('span', { className: 'muted' }, mb ? `→ ${mb.email_address}` : ''),
+        del)
+    })
+    if (rows.length === 0) rows.push(h('li', { className: 'muted' }, 'No aliases yet.'))
+    aliasList.replaceChildren(...rows)
+  }
+  const loadAliases = async () => {
+    try {
+      const res = await api<{ aliases: MailAlias[] }>('/api/v1/aliases')
+      aliases = res.aliases
+      aliasesAvailable = true
+    } catch (err) {
+      const status = (err as HttpError).status
+      if (status === 401) throw err
+      if (status === 503 || status === 404) { aliases = []; aliasesAvailable = false }
+      else toast(orgError(err))
+    }
+    drawAliases()
+  }
+  aliasAdd.addEventListener('click', async () => {
+    const local = aliasLocal.value.trim()
+    const mb = boxes().find(b => b.id === aliasMailbox.value)
+    if (!local || !mb) return
+    const domain = mb.email_address.split('@')[1]
+    const restore = busy(aliasAdd, 'Adding…')
+    try {
+      await api('/api/v1/aliases', { method: 'POST', body: JSON.stringify({ address: `${local}@${domain}`, mailbox_id: mb.id }) })
+      aliasLocal.value = ''
+      toast('Alias added')
+      await loadAliases()
+    } catch (err) { toast(orgError(err)) } finally { restore() }
+  })
+
+  // ---------- Catch-all ----------
+  const catchAlls = new Map<string, CatchAll>()
+  let catchAllAvailable = true
+  // Domains whose catch-all endpoint 404s: the domain is missing on the
+  // server, not the feature as a whole. Domains listed by GET /api/v1/domains.
+  const catchAllMissing = new Set<string>()
+  let catchAllDomains: string[] = []
+  // Domains with a Set/Disable PUT in flight: a second click is ignored and
+  // both buttons stay disabled until the request settles, so an older
+  // response cannot overwrite newer state.
+  const catchAllPending = new Set<string>()
+  // Unsaved target picks, keyed by domain: a redraw (after another
+  // domain's Set/Disable, or a failed load) rebuilds every row from
+  // the saved target only, which would silently discard a pick the
+  // user made but has not Set yet. Drafts are reapplied on redraw
+  // and cleared when their domain's Set succeeds.
+  const catchAllDrafts = new Map<string, string>()
+  // Generation counter for catch-all state: bumped on every
+  // successful Set/Disable. A load that started before the bump
+  // must not apply its snapshot afterwards — the Set/Disable
+  // already wrote newer state, and the load's response predates
+  // it. A stale load schedules one fresh load after it settles
+  // instead of overwriting.
+  let catchAllSeq = 0
+  let catchAllStaleReload = false
+  // Domains whose catch-all could not be read (the batch load failed
+  // for a reason other than 401/503): their state is unknown, never
+  // Off, and the row offers a retry instead of a wrong state.
+  const catchAllFailed = new Set<string>()
+  const catchAllList = h('ul', { className: 'org-list' })
+  const catchAllSection = section('Catch-all', 'Any address on a domain with no mailbox or alias of its own lands in one mailbox. Only enable this on a domain you control: it catches typos, spam, and anything else sent to the domain.',
+    catchAllList)
+  // Disables a domain's catch-all (PUT target null). Disabling needs
+  // no target address, so it works even for a domain with no mailbox
+  // on it, where no target can be offered. (The Set path below lives
+  // in putCatchAll because it also drives the target select.)
+  const disableCatchAll = async (domain: string, offBtn: HTMLButtonElement) => {
+    if (catchAllPending.has(domain)) return
+    catchAllPending.add(domain)
+    offBtn.disabled = true
+    const restore = busy(offBtn, 'Saving…')
+    let ok = false
+    try {
+      const res = await api<CatchAll>(`/api/v1/domains/${encodeURIComponent(domain)}/catch-all`, { method: 'PUT', body: JSON.stringify({ target_address: null }) })
+      ok = true
+      catchAlls.set(domain, res)
+      catchAllSeq++
+      toast(`Catch-all for ${domain} disabled`)
+      // The pending key comes off before the redraw: the new row is
+      // built from it, and a key still present would leave the live
+      // buttons disabled with nothing left to re-enable them.
+      catchAllPending.delete(domain)
+      drawCatchAll()
+    } catch (err) { toast(orgError(err)) } finally {
+      catchAllPending.delete(domain)
+      restore()
+      // On failure no redraw happened, so rebuild the row from the
+      // current state: a concurrent redraw may have detached this
+      // button, and the live row would otherwise stay disabled with
+      // no way to retry.
+      if (!ok) drawCatchAll()
+    }
+  }
+  const drawCatchAll = () => {
+    if (!catchAllAvailable) {
+      catchAllList.replaceChildren(h('li', { className: 'muted' }, 'Catch-all is not configured on this server.'))
+      return
+    }
+    if (catchAllDomains.length === 0) {
+      catchAllList.replaceChildren(h('li', { className: 'muted' }, 'No domains yet.'))
+      return
+    }
+    catchAllList.replaceChildren(...catchAllDomains.map(domain => {
+      if (catchAllMissing.has(domain)) {
+        return h('li', { className: 'org-item' },
+          h('span', { className: 'org-item-title' }, domain),
+          h('span', { className: 'muted' }, 'Not on this server.'))
+      }
+      if (catchAllFailed.has(domain)) {
+        const retryBtn = btn('btn btn-ghost btn-sm', 'Retry', 'refresh') as HTMLButtonElement
+        retryBtn.addEventListener('click', () => {
+          // Disabled until the load settles: a second click while a
+          // batch load is running would start a concurrent load whose
+          // completion overwrites shared state out of order. The
+          // redraw at the end of the load replaces this button, so
+          // there is nothing to re-enable.
+          retryBtn.disabled = true
+          // The promise is caught, not discarded: loadCatchAll
+          // rethrows 401, and an unhandled rejection would leave the
+          // user on a dead session instead of sending them to login.
+          loadCatchAll().catch((err) => {
+            if ((err as HttpError).status === 401) { account = null; void renderLogin() }
+          })
+        })
+        return h('li', { className: 'org-item' },
+          h('span', { className: 'org-item-title' }, domain),
+          h('span', { className: 'muted' }, "Couldn't load catch-all."),
+          retryBtn)
+      }
+      const state = catchAlls.get(domain)
+      const targets = boxes().filter(b => b.email_address.toLowerCase().endsWith(`@${domain}`))
+      if (targets.length === 0) {
+        // No mailbox on this domain, so there is no target the server
+        // would accept: PUT rejects a target address on another
+        // domain, so a picker over the admin's other mailboxes would
+        // only fail. Offer what the API does allow instead: disabling
+        // a catch-all that is already set, and an honest pointer to
+        // link a mailbox on this domain first. Enabling with a
+        // mailbox from another domain needs a backend decision to
+        // relax that same-domain validation.
+        if (!state?.enabled) {
+          return h('li', { className: 'org-item' },
+            h('span', { className: 'org-item-title' }, domain),
+            h('span', { className: 'muted' }, 'Catch-all needs a mailbox on this domain as its target. Link a mailbox on this domain first, then pick it here.'))
+        }
+        const offBtn = btn('btn btn-ghost btn-sm', 'Disable', 'x') as HTMLButtonElement
+        offBtn.disabled = catchAllPending.has(domain)
+        offBtn.addEventListener('click', () => { void disableCatchAll(domain, offBtn) })
+        return h('li', { className: 'org-item' },
+          h('span', { className: 'org-item-title' }, domain),
+          h('span', { className: 'muted' }, `→ ${state.target_address}`),
+          offBtn)
+      }
+      const sel = h('select', { className: 'input', 'aria-label': `Catch-all target for ${domain}` }) as HTMLSelectElement
+      // A pick the user made but has not Set yet survives redraws:
+      // without the draft it would silently revert to the saved
+      // target (or the first mailbox) whenever another domain's
+      // update rebuilds the rows.
+      const draft = catchAllDrafts.get(domain)
+      const picked = draft && targets.some(t => t.email_address === draft) ? draft : state?.target_address
+      sel.replaceChildren(...targets.map(t => h('option', { value: t.email_address, selected: picked === t.email_address }, t.email_address)))
+      sel.addEventListener('change', () => { catchAllDrafts.set(domain, sel.value) })
+      const setBtn = btn('btn btn-primary btn-sm', 'Set', 'check') as HTMLButtonElement
+      const offBtn = btn('btn btn-ghost btn-sm', 'Disable', 'x') as HTMLButtonElement
+      const pending = catchAllPending.has(domain)
+      setBtn.disabled = pending
+      offBtn.disabled = pending || !state?.enabled
+      const putCatchAll = async (clicked: HTMLButtonElement, target: string | null) => {
+        if (catchAllPending.has(domain)) return
+        catchAllPending.add(domain)
+        setBtn.disabled = true
+        offBtn.disabled = true
+        const restore = busy(clicked, 'Saving…')
+        let ok = false
+        try {
+          const res = await api<CatchAll>(`/api/v1/domains/${encodeURIComponent(domain)}/catch-all`, { method: 'PUT', body: JSON.stringify({ target_address: target }) })
+          ok = true
+          catchAlls.set(domain, res)
+          catchAllSeq++
+          // A Set just saved this pick, so it is no longer a draft —
+          // but only if the draft still holds this target. The user
+          // may have picked a different mailbox while the PUT was in
+          // flight, and that newer pick must survive the redraw.
+          // A Disable leaves the draft alone: the pick is still the
+          // user's choice for a later Set.
+          if (target !== null && catchAllDrafts.get(domain) === target) catchAllDrafts.delete(domain)
+          toast(target === null ? `Catch-all for ${domain} disabled` : `Catch-all for ${domain} set`)
+          // The pending key comes off before the redraw: the new row
+          // is built from it, and a key still present would leave
+          // the live buttons disabled with nothing left to
+          // re-enable them.
+          catchAllPending.delete(domain)
+          drawCatchAll()
+        } catch (err) { toast(orgError(err)) } finally {
+          catchAllPending.delete(domain)
+          restore()
+          // On failure no redraw happened, so rebuild the row from
+          // the current state: a concurrent redraw may have detached
+          // these buttons, and the live row would otherwise stay
+          // disabled with no way to retry.
+          if (!ok) drawCatchAll()
+        }
+      }
+      setBtn.addEventListener('click', () => { void putCatchAll(setBtn, sel.value) })
+      offBtn.addEventListener('click', () => { void putCatchAll(offBtn, null) })
+      return h('li', { className: 'org-item' },
+        h('span', { className: 'org-item-title' }, domain),
+        h('span', { className: 'muted' }, state?.enabled ? `→ ${state.target_address}` : 'Off'),
+        sel, setBtn, offBtn)
+    }))
+  }
+  // Domain list for the catch-all section. GET /api/v1/domains returns all
+  // server domains for admins and the user's own mailbox domains otherwise.
+  // Against an older server without the endpoint, fall back to the domains
+  // of the current user's mailboxes.
+  const loadDomains = async () => {
+    try {
+      const res = await api<{ domains: { name: string }[] }>('/api/v1/domains')
+      catchAllDomains = res.domains.map(d => d.name.toLowerCase()).sort()
+    } catch (err) {
+      const status = (err as HttpError).status
+      if (status === 401) throw err
+      if (status === 503) { catchAlls.clear(); catchAllMissing.clear(); catchAllAvailable = false; catchAllDomains = [] }
+      else {
+        if (status !== 404) toast(orgError(err))
+        catchAllDomains = [...new Set(boxes().map(b => b.email_address.split('@')[1].toLowerCase()))].sort()
+      }
+    }
+  }
+  // Per-domain reads, used only when the batch endpoint 404s: a 404
+  // from the batch endpoint only proves the endpoint is missing (an
+  // older server), not the domains. Each domain is read on its own —
+  // four concurrent workers, outcomes applied in domain order — so a
+  // per-domain 404 genuinely means that domain is missing, while
+  // any other failure marks the domain failed instead of a wrong Off.
+  // `seq` is the generation the calling load started at: if a
+  // Set/Disable landed while these reads were in flight, the
+  // outcomes are stale and must not overwrite that newer state.
+  const loadCatchAllPerDomain = async (seq: number) => {
+    const CONCURRENCY = 4
+    const outcomes: { res?: CatchAll; err?: unknown }[] = new Array(catchAllDomains.length)
+    let next = 0
+    let stopped = false
+    const workers = Array.from({ length: Math.min(CONCURRENCY, catchAllDomains.length) }, async () => {
+      while (!stopped) {
+        const i = next++
+        if (i >= catchAllDomains.length) return
+        const domain = catchAllDomains[i]
+        try {
+          outcomes[i] = { res: await api<CatchAll>(`/api/v1/domains/${encodeURIComponent(domain)}/catch-all`) }
+        } catch (err) {
+          outcomes[i] = { err }
+          const status = (err as HttpError).status
+          if (status === 401 || status === 503) stopped = true
+        }
+      }
+    })
+    await Promise.all(workers)
+    // A 401 still goes to the caller's sign-in recovery even when
+    // the snapshot is stale: the session is dead either way.
+    const authFailure = outcomes.find(o => o?.err && (o.err as HttpError).status === 401)
+    if (authFailure?.err) throw authFailure.err
+    if (seq !== catchAllSeq) { catchAllStaleReload = true; return }
+    catchAlls.clear()
+    catchAllMissing.clear()
+    catchAllFailed.clear()
+    for (let i = 0; i < catchAllDomains.length; i++) {
+      const outcome = outcomes[i]
+      if (!outcome) continue
+      const domain = catchAllDomains[i]
+      if (outcome.res) {
+        catchAlls.set(domain, outcome.res)
+        continue
+      }
+      const status = (outcome.err as HttpError).status
+      if (status === 401) throw outcome.err
+      if (status === 503) { catchAlls.clear(); catchAllMissing.clear(); catchAllFailed.clear(); catchAllAvailable = false; break }
+      if (status === 404) { catchAllMissing.add(domain); continue }
+      toast(orgError(outcome.err))
+      catchAllFailed.add(domain)
+    }
+  }
+  // The batch load in flight, if any: a retry clicked while a load
+  // is running reuses it instead of starting a second batch load,
+  // so two completions cannot overwrite shared state out of order.
+  let catchAllInFlight: Promise<void> | null = null
+  const loadCatchAll = (): Promise<void> => {
+    if (catchAllInFlight) return catchAllInFlight
+    const run = (async () => {
+      // Generation at load start: a Set/Disable after this point
+      // makes the snapshot below stale (see catchAllSeq above).
+      const seq = catchAllSeq
+      const stale = () => seq !== catchAllSeq
+      // One request for every domain, backed by a single domain-catalog
+      // read on the server (GET /api/v1/domains/catch-all). The old loop
+      // GETed each domain in turn — four concurrent workers, still one
+      // whole-catalog read per domain under `organize_lock` — and applied
+      // the results in domain order, so a 503 on an early domain could
+      // swallow a 401 on a later one, and a failed domain silently
+      // rendered Off. A failed batch load leaves the previous state
+      // alone and marks every domain failed, so the rows offer a retry
+      // instead of a wrong Off. A 404 means an older server without the
+      // endpoint, so the per-domain GETs run instead (see
+      // loadCatchAllPerDomain): a per-domain 404 genuinely means that
+      // domain is missing.
+      try {
+        const res = await api<{ catch_alls: CatchAll[]; missing: { name: string }[] }>('/api/v1/domains/catch-all')
+        if (stale()) {
+          // A Set/Disable landed while this load was in flight: its
+          // own state update is newer than this snapshot. Skip
+          // applying and reload once after settling instead.
+          catchAllStaleReload = true
+        } else {
+          catchAlls.clear()
+          catchAllMissing.clear()
+          catchAllFailed.clear()
+          // The batch enumerates every domain the caller may manage,
+          // so it is the authority on which domains to display: a
+          // domain outside the fallback list (an admin domain with a
+          // catch-all but no mailbox) would otherwise be stored but
+          // never drawn.
+          catchAllDomains = [...new Set([...res.catch_alls.map(c => c.domain.toLowerCase()), ...res.missing.map(m => m.name.toLowerCase())])].sort()
+          for (const c of res.catch_alls) catchAlls.set(c.domain.toLowerCase(), c)
+          for (const m of res.missing) catchAllMissing.add(m.name.toLowerCase())
+        }
+      } catch (err) {
+        const status = (err as HttpError).status
+        if (status === 401) throw err
+        if (status === 503) {
+          if (stale()) catchAllStaleReload = true
+          else { catchAlls.clear(); catchAllMissing.clear(); catchAllFailed.clear(); catchAllAvailable = false }
+        } else if (status === 404) {
+          await loadCatchAllPerDomain(seq)
+        } else {
+          if (stale()) catchAllStaleReload = true
+          else {
+            toast(orgError(err))
+            for (const domain of catchAllDomains) catchAllFailed.add(domain)
+          }
+        }
+      }
+      drawCatchAll()
+    })()
+    catchAllInFlight = run
+    // Cleared on settle so a later retry starts a fresh load. Both
+    // outcomes are observed here, so this derived promise never
+    // rejects and the callers still see the original outcome. A load
+    // that went stale reloads once here so a Retry click is not
+    // wasted on a snapshot that was skipped; the reload's own 401
+    // goes through the same sign-in recovery as a Retry.
+    const settle = () => {
+      if (catchAllInFlight === run) catchAllInFlight = null
+      if (catchAllStaleReload) {
+        catchAllStaleReload = false
+        void loadCatchAll().catch((err) => {
+          if ((err as HttpError).status === 401) { account = null; void renderLogin() }
+        })
+      }
+    }
+    void run.then(settle, settle)
+    return run
+  }
+
+  const sigSection = section('Signature', 'Added automatically to new messages. You can still edit or delete it in the composer.',
+    sigBox, h('div', { className: 'org-submit' }, sigSave, sigStatus))
+
   app.className = 'app-shell'
   app.replaceChildren(topbar, h('main', { className: 'app-main organize' }, h('div', { className: 'organize-inner' },
     h('h1', { className: 'pane-title' }, 'Organize'),
@@ -1949,13 +2734,21 @@ async function renderOrganize() {
     section('Labels', 'Tag messages without moving them. Starred is always available.', labelList,
       btn('btn btn-secondary btn-sm', 'New label', 'plus', { onclick: async () => { if (await newLabelDialog(base)) { drawLabels(); drawForm() } } })),
     section('Filters', `Filters run on the mail server as new mail arrives, even when ${BRAND.name} is closed. Moves run last; the first matching move wins.`, filterList, form),
-    section('Contacts', 'People you email often. They show up as suggestions when you type in To, Cc or Bcc.', contactList, contactForm))))
+    section('Contacts', 'People you email often. They show up as suggestions when you type in To, Cc or Bcc.', contactList, contactForm),
+    aliasSection, catchAllSection,
+    sigSection)), mobileNav('organize', account?.is_admin === true))
   folderList.replaceChildren(skeleton(2))
   try {
-    const [, f, ct] = await Promise.all([loadOrg(base), api<{ filters: FilterRule[] }>(`${base}/filters`), api<{ contacts: Contact[] }>('/api/v1/contacts?limit=100')])
+    const [, f, ct, sg] = await Promise.all([loadOrg(base), api<{ filters: FilterRule[] }>(`${base}/filters`), api<{ contacts: Contact[] }>('/api/v1/contacts?limit=100'),
+      api<Signature>(`${base}/signature`).catch(() => ({ text: '', html: '' }))])
     filters = f.filters
     contacts = ct.contacts
+    sigText.value = sg.text
+    sigRich.setHtml(sg.html)
     drawFolders(); drawLabels(); drawFilters(); drawContacts()
+    await loadAliases()
+    await loadDomains()
+    await loadCatchAll()
   } catch (err) {
     if ((err as HttpError).status === 401) { account = null; return renderLogin() }
     folderList.replaceChildren(errorState(orgError(err), () => { void renderOrganize() }))
@@ -1980,7 +2773,7 @@ async function renderDmarc() {
 
   const back = h('a', { href: '#/', className: 'btn btn-ghost btn-sm' }, icon('back'), h('span', { className: 'btn-label' }, 'Back to mail'))
   const topbar = h('header', { className: 'topbar organize-top' }, brand(location.hostname), back,
-    h('div', { className: 'topbar-right' }, h('span', { className: 'account-chip', title: email }, icon('account'), h('span', { className: 'account-email' }, email))))
+    h('div', { className: 'topbar-right' }, accountChip(email)))
   const scanBtn = btn('btn btn-primary btn-sm', 'Scan inbox for reports', 'refresh') as HTMLButtonElement
   const stats = h('div', { className: 'dmarc-stats' })
   const domainList = h('ul', { className: 'org-list' })
@@ -2109,7 +2902,7 @@ async function renderDmarc() {
     h('div', { className: 'org-submit' }, scanBtn),
     section('Totals', 'Across all imported reports.', stats),
     section('By domain', 'Open a domain to see its reports and the sources that sent mail for it.', domainList),
-    section('Worst offenders', 'Sources with the most failed messages, across all domains.', offenderList))))
+    section('Worst offenders', 'Sources with the most failed messages, across all domains.', offenderList))), mobileNav('dmarc', account?.is_admin === true))
   stats.replaceChildren()
   await load()
 }
@@ -2136,7 +2929,7 @@ async function renderTempStart(note = '') {
   stopTemp()
   setPage({ title: 'Free temporary email', description: 'Get a free disposable email address in one click. Receive-only, no sign-up, deleted automatically after 1 hour.', path: '/#/temp' })
   if (!account) {
-    try { const s = await api<{ email: string; is_admin?: boolean }>('/api/v1/session'); account = { email: s.email, mb: '', is_admin: s.is_admin === true } } catch { account = null }
+    try { const s = await api<{ email: string; is_admin?: boolean }>('/api/v1/session'); account = { email: s.email, mb: '', is_admin: s.is_admin === true, boxes: [] } } catch { account = null }
   }
   const loggedIn = !!account
   const status = h('div', { className: 'form-error', role: 'alert' }, ...(note ? [icon('alert'), note] : []))
@@ -2165,7 +2958,11 @@ async function renderTempStart(note = '') {
         h('li', {}, icon('shield'), h('span', {}, 'Not for sensitive or long-term mail.'))),
       status,
       h('div', { className: 'sticky-cta' }, create),
-      h('p', { className: 'auth-alt' }, loggedIn ? h('a', { href: '#/', className: 'link' }, 'Go to your mailbox →') : h('span', {}, 'Have an account? ', h('a', { href: '#/', className: 'link' }, 'Sign in →'))))),
+      h('p', { className: 'auth-alt' }, loggedIn ? h('a', { href: '#/', className: 'link' }, 'Go to your mailbox →') : h('span', {}, 'Have an account? ', h('a', { href: '#/', className: 'link' }, 'Sign in →')))));
+  // Logged-in users get the section nav too: the temp start page is a
+  // simple page with no sidebar, so without this the Temp tab is a dead
+  // end on phones (only "Go to your mailbox" leads out).
+  if (loggedIn) app.append(mobileNav('temp', account?.is_admin === true))
   create.focus({ preventScroll: true })
 }
 
@@ -2206,7 +3003,7 @@ async function renderTempInbox(inbox: TempInbox, justCreated = false) {
   // Resolve auth state so the topbar reflects a logged-in session instead of
   // always showing "Sign in" (issue: logged-in users saw "Sign in" on /#/temp).
   if (!account) {
-    try { const s = await api<{ email: string; is_admin?: boolean }>('/api/v1/session'); account = { email: s.email, mb: '', is_admin: s.is_admin === true } } catch { account = null }
+    try { const s = await api<{ email: string; is_admin?: boolean }>('/api/v1/session'); account = { email: s.email, mb: '', is_admin: s.is_admin === true, boxes: [] } } catch { account = null }
   }
   const loggedIn = !!account
   const auth = { headers: { authorization: `Bearer ${inbox.access_token}` } }
@@ -2300,7 +3097,7 @@ async function renderTempInbox(inbox: TempInbox, justCreated = false) {
     searchBox((q) => { query = q; draw() }),
     h('div', { className: 'topbar-right' },
       loggedIn
-        ? h('span', { className: 'account-chip', title: account!.email }, icon('account'), h('span', { className: 'account-email' }, account!.email))
+        ? accountChip(account!.email)
         : h('a', { href: '#/', className: 'btn btn-ghost btn-sm' }, icon('account'), h('span', { className: 'btn-label' }, 'Sign in')),
       btn('btn btn-ghost btn-icon-sm', 'Discard address', 'close', { onclick: discard })))
 
@@ -2368,6 +3165,17 @@ function renderSignedOut() {
     ...(BRAND.hideTempInbox ? [] : [h('a', { href: '#/temp', className: 'link' }, 'Or get a temporary inbox →')])))
 }
 
+// ---------- Integration docs (public page, generated from docs/INTEGRATIONS.md) ----------
+function renderIntegrationDocs() {
+  setPage({ title: 'Integration docs', description: `How companion apps send auth mail through the ${BRAND.name} transactional email API.`, path: '/#/docs/integrations', noindex: true })
+  const article = document.createElement('article')
+  // Upstream docs are written for the reference instance; the product name is
+  // the operator's, so swap the bare word (IRIS_ env vars and iris-api stay).
+  const name = BRAND.name.replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c] as string))
+  article.innerHTML = INTEGRATION_DOCS_HTML.replace(/\bIRIS\b/g, name)
+  simplePage('legal', h('p', {}, h('a', { href: '#/', className: 'link' }, `← Back to ${BRAND.name}`)), article)
+}
+
 function renderNotFound() {
   setPage({ title: 'Page not found', description: 'This page does not exist.', path: '/404', noindex: true })
   simplePage('auth-main', h('section', { className: 'auth-card center' },
@@ -2384,6 +3192,13 @@ type AdminUser = {
   mailboxes: { email_address: string; quota_bytes: number; status: string }[]
   active_sessions: number; last_seen_at: string | null
 }
+type IntegrationAppFull = {
+  id: string
+  host: string
+  created_at: string
+  templates: { id: string; subject: string; intro: string; closing: string }[]
+}
+
 type AdminSummary = {
   users: { total: number; active: number; disabled: number; truncated: boolean; list: AdminUser[] }
   quotas: {
@@ -2394,13 +3209,15 @@ type AdminSummary = {
     organize: { max_labels: number; max_custom_folders: number; max_filters: number }
     integration_email_enabled: boolean
     relay_configured: boolean
+    relay_providers: string[]
   }
   delivery: {
     transactional_last_24h: Record<string, number>
     transactional_last_7d: Record<string, number>
     transactional_per_app_last_7d: Record<string, Record<string, number>>
-    transactional_recent: { id: string; app_id: string; template_id: string; status: string; provider_message_id: string | null; created_at: string }[]
+    transactional_recent: { id: string; app_id: string; template_id: string; status: string; provider: string | null; provider_message_id: string | null; error_message: string | null; created_at: string }[]
     integration_keys: { key_id: string; app_id: string; status: string; daily_send_limit: number; last_used_at: string | null; expires_at: string | null }[]
+    integration_apps: { id: string; host: string; templates: string[] }[]
     user_sends_last_24h: number
   }
   temp_inboxes: {
@@ -2409,6 +3226,12 @@ type AdminSummary = {
     active_list: { id: string; address: string; created_at: string; expires_at: string; message_count: number }[]
   }
 }
+
+type AuditEvent = {
+  id: string; user_id: string | null; actor_email: string; action: string
+  target_type: string | null; target_id: string | null; detail: Record<string, unknown>; ip: string | null; created_at: string
+}
+type AuditPage = { events: AuditEvent[]; next_before: string | null }
 
 /** Admin dashboard: users, quotas, delivery status, and the actions
  * an admin can take on them. The server gates every admin endpoint,
@@ -2419,12 +3242,12 @@ async function renderAdmin() {
   setPage({ title: 'Admin', description: `${BRAND.name} admin dashboard: users, quotas and delivery status.`, path: '/', noindex: true })
   const back = h('a', { href: '#/', className: 'btn btn-ghost btn-sm' }, icon('back'), h('span', { className: 'btn-label' }, 'Back to mail'))
   const topbar = h('header', { className: 'topbar organize-top' }, brand(location.hostname), back,
-    h('div', { className: 'topbar-right' }, h('span', { className: 'account-chip', title: email }, icon('account'), h('span', { className: 'account-email' }, email))))
+    h('div', { className: 'topbar-right' }, accountChip(email)))
   const title = h('h1', { className: 'pane-title' }, 'Admin')
   const intro = h('p', { className: 'muted' }, 'Users, quotas and delivery status. Disable users, revoke sessions and keys, and delete temp inboxes.')
   const body = h('div', { className: 'admin-inner' })
   app.className = 'app-shell'
-  app.replaceChildren(topbar, h('main', { className: 'app-main organize' }, body))
+  app.replaceChildren(topbar, h('main', { className: 'app-main organize' }, body), mobileNav('admin', account?.is_admin === true))
   body.replaceChildren(title, intro, skeleton(4))
 
   const stat = (label: string, value: string) =>
@@ -2447,6 +3270,16 @@ async function renderAdmin() {
     key_not_active: 'That key is already revoked.',
     temp_inbox_not_active: 'That inbox is already gone.',
     not_found: 'That item no longer exists. Reload the page to see the latest state.',
+    unknown_app: 'That app no longer exists. Reload the page to see the latest state.',
+    invalid_app: 'App names use lowercase letters, digits and hyphens.',
+    unsupported_app: 'That app is not registered. Check the app name.',
+    invalid_host: 'The host must be a bare hostname, no scheme or port.',
+    invalid_templates: 'Each app needs 1 to 4 templates with an id, subject, intro and closing.',
+    duplicate_app: 'An app with that id is already registered.',
+    duplicate_host: 'Another app already uses that host.',
+    app_has_active_keys: 'That app still has active keys. Revoke them first, then delete the app.',
+    invalid_limits: 'Expiry must be 1 to 365 days and the daily limit 1 to 10000.',
+    invalid_scopes: 'Those scopes are not allowed for this app.',
   }[(err as HttpError).code] ?? 'Something went wrong. Try again.')
   /** Confirm, run one admin action, toast the outcome, reload the page. */
   const adminAction = async (confirm: [string, string, string], path: string, done: string) => {
@@ -2487,6 +3320,223 @@ async function renderAdmin() {
     const perAppRows = Object.entries(s.delivery.transactional_per_app_last_7d)
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([app, c]) => [app, String(c.accepted ?? 0), String(c.failed ?? 0), String(c.sending ?? 0), String(c.unknown ?? 0)])
+    // Create-key form. Scopes follow the selected app: one per template
+    // it owns, plus email:status. All are checked by default, which is
+    // what the API does when scopes are omitted.
+    const keyApps = s.delivery.integration_apps
+    const keyApp = h('select', { id: 'key-app', className: 'org-select' },
+      ...keyApps.map((a) => h('option', { value: a.id }, `${a.id} (${a.host})`))) as HTMLSelectElement
+    const keyExpires = h('input', { id: 'key-expires', type: 'number', min: '1', max: '365', value: '365', autocomplete: 'off', spellcheck: false }) as HTMLInputElement
+    const keyLimit = h('input', { id: 'key-limit', type: 'number', min: '1', max: '10000', value: '100', autocomplete: 'off', spellcheck: false }) as HTMLInputElement
+    const keyScopes = h('div', { className: 'admin-scopes' })
+    const keyFormError = h('div', { className: 'form-error', role: 'alert' })
+    const keySecret = h('div', { className: 'admin-secret', hidden: true })
+    const drawKeyScopes = () => {
+      const app = keyApps.find((a) => a.id === keyApp.value)
+      const scopes = app ? [...app.templates.map((t) => `email:template:${t}`), 'email:status'] : []
+      keyScopes.replaceChildren(...scopes.map((scope) => {
+        const cb = h('input', { type: 'checkbox', value: scope, checked: true }) as HTMLInputElement
+        return h('label', { className: 'admin-scope' }, cb, ` ${scope}`)
+      }))
+    }
+    keyApp.onchange = drawKeyScopes
+    drawKeyScopes()
+    const keyForm = h('form', { className: 'org-form' },
+      h('div', { className: 'field' }, h('label', { htmlFor: 'key-app' }, 'App'), keyApp),
+      h('div', { className: 'field' }, h('label', { htmlFor: 'key-expires' }, 'Expires in (days, 1 to 365)'), keyExpires),
+      h('div', { className: 'field' }, h('label', { htmlFor: 'key-limit' }, 'Daily limit (1 to 10000)'), keyLimit),
+      h('div', { className: 'field' }, h('label', {}, 'Scopes'), keyScopes),
+      keyFormError,
+      h('button', { type: 'submit', className: 'btn btn-primary' }, h('span', { className: 'btn-label' }, 'Create integration key')))
+    keyForm.onsubmit = async (e) => {
+      e.preventDefault()
+      keyFormError.replaceChildren()
+      const expires = Number(keyExpires.value)
+      const limit = Number(keyLimit.value)
+      if (!Number.isInteger(expires) || expires < 1 || expires > 365 || !Number.isInteger(limit) || limit < 1 || limit > 10000) {
+        keyFormError.replaceChildren(h('span', {}, 'Expiry must be 1 to 365 days and the daily limit 1 to 10000.'))
+        return
+      }
+      const scopes = [...keyScopes.querySelectorAll('input:checked')].map((cb) => (cb as HTMLInputElement).value)
+      if (!scopes.length) {
+        keyFormError.replaceChildren(h('span', {}, 'Pick at least one scope.'))
+        return
+      }
+      try {
+        const created = await api<{ key_id: string; app: string; secret: string; expires_at: string; daily_limit: number; scopes: string[] }>('/api/v1/admin/integration-keys', {
+          method: 'POST',
+          body: JSON.stringify({ app: keyApp.value, expires_days: expires, daily_limit: limit, scopes }),
+        })
+        keyForm.hidden = true
+        keySecret.hidden = false
+        const secretInput = h('input', { type: 'text', readonly: true, value: created.secret, autocomplete: 'off', spellcheck: false, 'aria-label': 'New integration key secret' }) as HTMLInputElement
+        secretInput.onclick = () => secretInput.select()
+        keySecret.replaceChildren(
+          h('p', {}, 'Key created. Copy the secret now, it will never be shown again.'),
+          h('div', { className: 'admin-secret-row' }, secretInput,
+            btn('btn btn-ghost btn-sm', 'Copy', undefined, { onclick: async () => { try { await navigator.clipboard.writeText(created.secret); toast('Secret copied.') } catch { toast('Copy failed. Select the secret and copy it by hand.') } } })),
+          btn('btn btn-ghost btn-sm', 'Done', undefined, { onclick: () => { void renderAdmin() } }))
+      } catch (err) { keyFormError.replaceChildren(h('span', {}, adminError(err))) }
+    }
+    // Integration apps. The table reads the dedicated list endpoint
+    // (full template text); the key form above reads the summary's
+    // id-only list. Both refresh together when the page reloads.
+    const appsList = await api<{ apps: IntegrationAppFull[] }>('/api/v1/admin/integration-apps')
+    const appFormError = h('div', { className: 'form-error', role: 'alert' })
+    const appId = h('input', { id: 'app-id', type: 'text', autocomplete: 'off', spellcheck: false, placeholder: 'myapp' }) as HTMLInputElement
+    const appHost = h('input', { id: 'app-host', type: 'text', autocomplete: 'off', spellcheck: false, placeholder: 'myapp.example.com' }) as HTMLInputElement
+    const templateRows = h('div', { className: 'admin-templates' })
+    const appSubmit = h('button', { type: 'submit', className: 'btn btn-primary' }, h('span', { className: 'btn-label' }, 'Register app'))
+    const appCancel = h('button', { type: 'button', className: 'btn btn-ghost', hidden: true }, h('span', { className: 'btn-label' }, 'Cancel'))
+    const appFormTitle = h('p', {}, 'Register a new app. It can send and take keys at once, no restart needed.')
+    type TemplateRow = { row: HTMLElement; id: HTMLInputElement; subject: HTMLInputElement; intro: HTMLTextAreaElement; closing: HTMLTextAreaElement }
+    let templateRowList: TemplateRow[] = []
+    let editingAppId: string | null = null
+    const addTemplateRow = (t?: { id: string; subject: string; intro: string; closing: string }) => {
+      const id = h('input', { type: 'text', autocomplete: 'off', spellcheck: false, placeholder: 'auth.verify', value: t?.id ?? '' }) as HTMLInputElement
+      const subject = h('input', { type: 'text', autocomplete: 'off', spellcheck: false, placeholder: 'Verify your email', value: t?.subject ?? '' }) as HTMLInputElement
+      const intro = h('textarea', { rows: '2', spellcheck: false, placeholder: 'Use this link to verify your email address.' }, t?.intro ?? '') as HTMLTextAreaElement
+      const closing = h('textarea', { rows: '2', spellcheck: false, placeholder: 'If you did not create this account, ignore this message.' }, t?.closing ?? '') as HTMLTextAreaElement
+      const row = h('div', { className: 'admin-template' },
+        h('div', { className: 'admin-template-row' },
+          h('div', { className: 'field' }, h('label', {}, 'Template id'), id),
+          h('div', { className: 'field' }, h('label', {}, 'Subject'), subject)),
+        h('div', { className: 'field' }, h('label', {}, 'Intro'), intro),
+        h('div', { className: 'field' }, h('label', {}, 'Closing'), closing),
+        h('div', {}, btn('btn btn-ghost btn-sm', 'Remove template', undefined, { onclick: () => {
+          if (templateRowList.length <= 1) return
+          templateRowList = templateRowList.filter((r) => r.row !== row)
+          row.remove()
+        } })))
+      templateRowList.push({ row, id, subject, intro, closing })
+      templateRows.append(row)
+    }
+    const resetAppForm = () => {
+      editingAppId = null
+      appId.value = ''
+      appId.disabled = false
+      appHost.value = ''
+      templateRowList = []
+      templateRows.replaceChildren()
+      addTemplateRow()
+      appSubmit.replaceChildren(h('span', { className: 'btn-label' }, 'Register app'))
+      appCancel.hidden = true
+      appFormTitle.replaceChildren('Register a new app. It can send and take keys at once, no restart needed.')
+      appFormError.replaceChildren()
+    }
+    const startEditApp = (a: IntegrationAppFull) => {
+      editingAppId = a.id
+      appId.value = a.id
+      appId.disabled = true
+      appHost.value = a.host
+      templateRowList = []
+      templateRows.replaceChildren()
+      a.templates.forEach((t) => addTemplateRow(t))
+      appSubmit.replaceChildren(h('span', { className: 'btn-label' }, 'Save changes'))
+      appCancel.hidden = false
+      appFormTitle.replaceChildren(`Editing ${a.id}. The id cannot change; the host and templates are replaced.`)
+      appFormError.replaceChildren()
+    }
+    const deleteApp = async (a: IntegrationAppFull) => {
+      if (!(await confirmDialog(`Delete ${a.id}?`, 'The app and its templates are removed. This cannot be undone.', 'Delete app'))) return
+      try { await api(`/api/v1/admin/integration-apps/${encodeURIComponent(a.id)}`, { method: 'DELETE' }); toast(`${a.id} deleted`); void renderAdmin() } catch (err) { toast(adminError(err)) }
+    }
+    const appForm = h('form', { className: 'admin-app-form' },
+      h('div', { className: 'field' }, h('label', { htmlFor: 'app-id' }, 'App id'), appId),
+      h('div', { className: 'field' }, h('label', { htmlFor: 'app-host' }, 'Host'), appHost),
+      h('div', { className: 'field' }, h('label', {}, 'Templates'), templateRows,
+        btn('btn btn-ghost btn-sm', 'Add template', undefined, { onclick: () => { addTemplateRow() } })),
+      appFormError,
+      h('div', { className: 'admin-actions' }, appSubmit, appCancel))
+    appCancel.onclick = () => resetAppForm()
+    appForm.onsubmit = async (e) => {
+      e.preventDefault()
+      appFormError.replaceChildren()
+      const id = appId.value.trim().toLowerCase()
+      const host = appHost.value.trim().toLowerCase()
+      const templates = templateRowList.map((r) => ({
+        id: r.id.value.trim(),
+        subject: r.subject.value.trim(),
+        intro: r.intro.value.trim(),
+        closing: r.closing.value.trim(),
+      }))
+      if (!id || !host) {
+        appFormError.replaceChildren(h('span', {}, 'Fill in the app id and host.'))
+        return
+      }
+      if (!templates.length || templates.some((t) => !t.id || !t.subject || !t.intro || !t.closing)) {
+        appFormError.replaceChildren(h('span', {}, 'Each template needs an id, subject, intro and closing.'))
+        return
+      }
+      try {
+        if (editingAppId) {
+          await api(`/api/v1/admin/integration-apps/${encodeURIComponent(editingAppId)}`, {
+            method: 'PUT',
+            body: JSON.stringify({ host, templates }),
+          })
+          toast(`${editingAppId} updated`)
+        } else {
+          await api('/api/v1/admin/integration-apps', {
+            method: 'POST',
+            body: JSON.stringify({ id, host, templates }),
+          })
+          toast(`${id} registered`)
+        }
+        void renderAdmin()
+      } catch (err) { appFormError.replaceChildren(h('span', {}, adminError(err))) }
+    }
+    resetAppForm()
+    const appRows = appsList.apps.map((a) => [
+      a.id,
+      a.host,
+      a.templates.map((t) => `${t.id} (${t.subject})`).join(', '),
+      fmtDate(a.created_at),
+      h('span', { className: 'admin-actions' },
+        btn('btn btn-ghost btn-sm', 'Edit', undefined, { onclick: () => startEditApp(a) }),
+        btn('btn btn-ghost btn-sm', 'Delete', undefined, { onclick: () => void deleteApp(a) })),
+    ])
+    // Audit trail. Loads after the dashboard renders, so a failure
+    // here never takes the whole page down; the section shows a note
+    // instead. Filters are exact action names and actor emails (or
+    // user ids); Load more follows the server cursor.
+    let auditEvents: AuditEvent[] = []
+    let auditNext: string | null = null
+    const auditWrap = h('div', {})
+    const auditAction = h('input', { type: 'text', autocomplete: 'off', spellcheck: false, placeholder: 'login.success', 'aria-label': 'Filter by action' }) as HTMLInputElement
+    const auditUser = h('input', { type: 'text', autocomplete: 'off', spellcheck: false, placeholder: 'actor email or user id', 'aria-label': 'Filter by user' }) as HTMLInputElement
+    const auditDetail = (d: Record<string, unknown>) => { const s = JSON.stringify(d); return s === '{}' ? '—' : s }
+    const drawAudit = () => {
+      auditWrap.replaceChildren(
+        auditEvents.length
+          ? table(['Time', 'Actor', 'Action', 'Target', 'Detail'], auditEvents.map((e) => [
+            fmtDate(e.created_at), e.actor_email, e.action,
+            e.target_type && e.target_id ? `${e.target_type} ${e.target_id}` : '—',
+            auditDetail(e.detail),
+          ]))
+          : h('p', { className: 'muted' }, 'No audit events match.'),
+        ...(auditNext ? [h('div', { className: 'load-more' },
+          h('span', { className: 'load-more-count' }, `Showing ${auditEvents.length}`),
+          btn('btn btn-secondary btn-sm', 'Load more', undefined, { onclick: () => { void loadAudit() } }))] : []))
+    }
+    const loadAudit = async (reset = false) => {
+      if (reset) { auditEvents = []; auditNext = null }
+      const params = new URLSearchParams({ limit: '50' })
+      if (auditNext) params.set('before', auditNext)
+      if (auditAction.value.trim()) params.set('action', auditAction.value.trim())
+      if (auditUser.value.trim()) params.set('user', auditUser.value.trim())
+      try {
+        const page = await api<AuditPage>(`/api/v1/admin/audit?${params.toString()}`)
+        auditEvents = [...auditEvents, ...page.events]
+        auditNext = page.next_before
+        drawAudit()
+      } catch {
+        auditWrap.replaceChildren(h('p', { className: 'muted' }, 'Could not load the audit trail. Try again later.'))
+      }
+    }
+    const auditFilters = h('div', { className: 'org-form' },
+      h('div', { className: 'field' }, h('label', {}, 'Action'), auditAction),
+      h('div', { className: 'field' }, h('label', {}, 'User'), auditUser),
+      btn('btn btn-secondary btn-sm', 'Filter', undefined, { onclick: () => { void loadAudit(true) } }))
     body.replaceChildren(title, intro,
       h('div', { className: 'admin-stats' },
         stat('Users', String(s.users.total)),
@@ -2513,14 +3563,14 @@ async function renderAdmin() {
           ['Custom folders', String(s.quotas.organize.max_custom_folders)],
           ['Filters', String(s.quotas.organize.max_filters)],
           ['Transactional email', s.quotas.integration_email_enabled ? 'enabled' : 'disabled'],
-          ['Outbound relay', s.quotas.relay_configured ? 'configured' : 'not configured'],
+          ['Outbound relay', s.quotas.relay_providers.length ? s.quotas.relay_providers.join(', ') : 'not configured'],
         ])),
       section('Delivery', 'Transactional email is the API that lets companion apps send auth mail. User sends are counted in aggregate only; individual sends are not attributed.',
         h('p', { className: 'muted' }, `Last 24h: ${countsText(t24)}`),
         h('p', { className: 'muted' }, `Last 7 days: ${countsText(s.delivery.transactional_last_7d)}`),
         table(['App', 'Accepted', 'Failed', 'Sending', 'Unknown'], perAppRows.length ? perAppRows : [['—', '0', '0', '0', '0']]),
-        table(['Time', 'App', 'Template', 'Status', 'Provider id'], s.delivery.transactional_recent.map((r) => [
-          fmtDate(r.created_at), r.app_id, r.template_id, r.status, r.provider_message_id ?? '—',
+        table(['Time', 'App', 'Template', 'Status', 'Provider', 'Provider id', 'Error'], s.delivery.transactional_recent.map((r) => [
+          fmtDate(r.created_at), r.app_id, r.template_id, r.status, r.provider ?? '—', r.provider_message_id ?? '—', r.error_message ?? '—',
         ])),
         table(['App', 'Status', 'Daily limit', 'Last used', 'Expires', 'Actions'], s.delivery.integration_keys.map((k) => [
           k.app_id, k.status, String(k.daily_send_limit), k.last_used_at ? fmtDate(k.last_used_at) : '—', k.expires_at ? fmtDate(k.expires_at) : '—',
@@ -2529,7 +3579,16 @@ async function renderAdmin() {
               [`Revoke the ${k.app_id} key?`, 'Apps using this key stop authenticating at once.', 'Revoke key'],
               `/api/v1/admin/integration-keys/${k.key_id}/revoke`, `Key revoked for ${k.app_id}`) })
             : h('span', { className: 'muted' }, '—'),
-        ]))),
+        ])),
+        h('h3', {}, 'Integration apps'),
+        h('p', { className: 'muted' }, 'Apps registered here can send transactional email and take keys. Changes take effect at once, no restart needed.'),
+        table(['App', 'Host', 'Templates', 'Registered', 'Actions'], appRows.length ? appRows : [['—', '—', '—', '—', 'No apps registered yet.']]),
+        appFormTitle,
+        appForm,
+        h('p', { className: 'muted' }, 'Setup guide for companion apps: ', h('a', { href: '#/docs/integrations' }, 'Integration docs')),
+        h('p', {}, 'Create an integration key for a companion app. The secret is shown once, copy it before you press Done.'),
+        keyForm,
+        keySecret),
       section('Temp inboxes', `${s.temp_inboxes.created_last_24h} created in the last 24 hours.`,
         table(['Status', 'Inboxes', 'Messages', 'Bytes'], Object.entries(s.temp_inboxes.by_status)
           .sort(([a], [b]) => a.localeCompare(b))
@@ -2541,7 +3600,10 @@ async function renderAdmin() {
               [`Delete ${t.address}?`, 'The address stops working right away and its messages will be deleted. You cannot undo this.', 'Delete address'],
               `/api/v1/admin/temp-inboxes/${t.id}/delete`, `${t.address} deleted`) }),
           ]))]
-          : [h('p', { className: 'muted' }, 'No active temp inboxes right now.')])))
+          : [h('p', { className: 'muted' }, 'No active temp inboxes right now.')])),
+      section('Audit trail', 'Who did what, when. Logins, sends, admin actions, key and mailbox changes. Reads are never recorded, and rows are kept forever.',
+        auditFilters, auditWrap))
+    void loadAudit()
 
   } catch (err) {
     if ((err as HttpError).status === 401) { account = null; return renderLogin() }
@@ -2565,6 +3627,7 @@ function route() {
     return renderTempStart()
   }
   if (r === '/signed-out') return renderSignedOut()
+  if (r === '/docs/integrations') return renderIntegrationDocs()
   let view: MailView | undefined
   try {
     if (r === '/') view = { kind: 'role', role: 'inbox' }

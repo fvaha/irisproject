@@ -11,14 +11,27 @@ A self-hosted email platform combining permanent mailboxes and temporary inboxes
 - **Permanent mailboxes** — sign in with your mail-server account; five fixed
   folders (Inbox, Sent, Drafts, Archive, Trash), server-side search,
   plain-text compose with autosave drafts, reply/forward, attachments,
-  raw view, and DMARC report previews.
+  undo send (10 second window), raw view, and DMARC report previews.
+  Rich-text compose (bold, italic, lists, links) sends
+  multipart/alternative with a sanitized HTML part, and each mailbox
+  can have its own signature, set on the Organize page. Link extra
+  mail-server accounts to one login and switch between them from the
+  account menu; each keeps its own folders, labels, filters and
+  signature, and compose always sends from the active mailbox. Admins
+  get an audit trail of logins, sends, and admin actions on the Admin
+  page; its rows are kept forever, with no retention prune.
 - **Temporary inboxes** — anonymous, receive-only addresses that live 1 hour,
   no sign-up. Web UI: `/#/temp`.
 - **Transactional email API** — scoped API keys let your own apps send
-  auth emails (verify, password reset, sign-in link) through IRIS.
+  auth emails (verify, password reset, sign-in link) through IRIS
+  (see [`docs/INTEGRATIONS.md`](docs/INTEGRATIONS.md)).
 - **Separate HTML-mail origin** — HTML bodies can render in an isolated
   origin behind one-time tokens instead of the app origin (see
   [`docs/separate-mail-origin.md`](docs/separate-mail-origin.md)).
+- **Content-Security-Policy** — the app shell ships a strict CSP header
+  (no inline script, handler or style; Turnstile and Google Fonts hosts
+  allowlisted) from the fronting server, and the API stamps the same
+  policy on its own responses.
 
 ## Documentation
 
@@ -30,6 +43,7 @@ A self-hosted email platform combining permanent mailboxes and temporary inboxes
 - [IPD](docs/06-IPD.md) — Implementation Plan
 - [Design System](docs/design.md) — UI/UX Design
 - [Production Readiness](docs/07-PRODUCTION-READINESS.md) — launch checklist + DNS status
+- [Integrations](docs/INTEGRATIONS.md): transactional email API: keys, sending, limits, troubleshooting
 - [Roadmap](ROADMAP.md) — what is built and what is planned
 
 ## Prerequisites
@@ -171,6 +185,8 @@ Every variable in [`.env.example`](.env.example) is read by the code
 | `TURNSTILE_SECRET_KEY` | (empty) | Cloudflare Turnstile secret key for login verification; empty = logins skip the challenge. The public half is the web build-time variable `VITE_TURNSTILE_SITE_KEY` — see "Login CAPTCHA" below |
 | `TURNSTILE_HOSTNAMES` | (empty) | Comma-separated frontend hostnames a Turnstile token must have been minted on (e.g. `mail.example.com`); while the secret is set, an empty list rejects every login. Loopback hostnames (`localhost`, `127.0.0.1`, `::1`) are rejected at startup in production (allowed outside production, for localhost testing) |
 | `STALWART_API_URL` | `http://localhost:8092` | JMAP API, loopback only |
+| `STALWART_MANAGEMENT_URL` | `http://127.0.0.1:8080` | Stalwart management (JMAP) API, loopback only — the alias and catch-all endpoints talk here, never to `STALWART_API_URL` |
+| `STALWART_ADMIN_USER`, `STALWART_ADMIN_PASSWORD` | (empty) | Stalwart admin credential for the management API (alias and catch-all changes). The account must hold `sysAccountGet`, `sysAccountUpdate`, `sysDomainGet` and `sysDomainUpdate`, and every permission of the accounts it changes (a System Administrator role account). While either is empty, the alias and catch-all endpoints answer 503 `aliases_unavailable` |
 | `TEMP_INBOX_DOMAIN` | `inbox.example.com` | Domain for temporary addresses; needs a catch-all mailbox |
 | `TEMP_INBOX_DEFAULT_EXPIRY_HOURS` | `1` | Temp inbox lifetime |
 | `TEMP_INBOX_MAIL_USER`, `TEMP_INBOX_MAIL_PASSWORD` | (empty) | Catch-all mailbox credentials |
@@ -179,9 +195,11 @@ Every variable in [`.env.example`](.env.example) is read by the code
 | `IRIS_INTEGRATION_EMAIL_FROM` | (empty) | Fixed sender for the transactional email API; leave blank to disable |
 | `IRIS_INTEGRATION_EMAIL_ENABLED` | `false` | Explicit opt-in for integration email delivery |
 | `IRIS_INTEGRATION_APPS` | (unset) | JSON registry of apps allowed to send transactional email; when unset, a built-in example registry is used — see `apps/api/src/integration_apps.rs` |
-| `RESEND_API_KEY` | (empty) | When set, mail to other domains is relayed through Resend |
+| `RESEND_API_KEY` | (empty) | When set, mail to other domains is relayed through Resend (first in the failover chain) |
 | `IRIS_RESEND_API_URL` | (empty) | Local fake relay override; accepted only outside `production` and only on localhost |
-| `IRIS_PASSWORD_RESET_SERVICE_TOKEN`, `IRIS_PASSWORD_RESET_EMAIL_FROM`, `IRIS_PASSWORD_RESET_EMAIL_TO`, `IRIS_PASSWORD_RESET_PUBLIC_ORIGIN` | (empty) | Optional password-reset webhook for a trusted companion app; all must be set (plus `RESEND_API_KEY`) for the endpoint to answer. Deprecated `IRIS_TIMELESS_*` / `TIMELESS_PUBLIC_ORIGIN` names still work as fallback — see "Password-reset webhook" below |
+| `BREVO_API_KEY` | (empty) | When set, Brevo is the second provider in the failover chain, tried when Resend answers with an HTTP error |
+| `IRIS_BREVO_API_URL` | (empty) | Local fake relay override; accepted only outside `production` and only on localhost |
+| `IRIS_PASSWORD_RESET_SERVICE_TOKEN`, `IRIS_PASSWORD_RESET_EMAIL_FROM`, `IRIS_PASSWORD_RESET_EMAIL_TO`, `IRIS_PASSWORD_RESET_PUBLIC_ORIGIN` | (empty) | Optional password-reset webhook for a trusted companion app; all must be set (plus a relay key, `RESEND_API_KEY` or `BREVO_API_KEY`) for the endpoint to answer. Deprecated `IRIS_TIMELESS_*` / `TIMELESS_PUBLIC_ORIGIN` names still work as fallback — see "Password-reset webhook" below |
 | `MAIL_CONTENT_ORIGIN` | (empty) | Separate origin serving HTML mail bodies (bare `https://host`, no path); empty = same-origin srcdoc frame |
 | `IRIS_ADMIN_EMAILS` | (empty) | Comma-separated emails allowed to see the read-only admin dashboard (`#/admin`); empty = nobody is an admin, every admin request answers 403 |
 
@@ -238,8 +256,8 @@ message from `IRIS_PASSWORD_RESET_EMAIL_FROM` to the fixed recipient
 `IRIS_PASSWORD_RESET_EMAIL_TO` (never taken from the request), containing
 a link to `https://<IRIS_PASSWORD_RESET_PUBLIC_ORIGIN>/admin/reset#token=<token>`.
 The endpoint answers `202 {"accepted": true}`; `401` for a wrong or
-missing bearer token, `503` while any of the four variables (or the relay,
-`RESEND_API_KEY`) is unset, `400` for a malformed token, `502` when
+missing bearer token, `503` while any of the four variables (or a relay
+key) is unset, `400` for a malformed token, `502` when
 delivery fails. It is opt-in: with any variable unset the route still
 exists but always answers `503`.
 
@@ -261,7 +279,7 @@ Public site settings (build-time, all optional — defaults in `apps/web/vite.co
 | Variable | Default | Used for |
 |---|---|---|
 | `VITE_SITE_URL` | `https://mail.example.com` | canonical URLs, Open Graph image, `robots.txt`, `sitemap.xml` |
-| `VITE_CONTACT_EMAIL` | `admin@example.com` | footer + Privacy/Terms contact |
+| `VITE_CONTACT_EMAIL` | `admin@meowlabs.id` | footer + Privacy/Terms contact |
 | `VITE_CONTACT_ADDRESS` | empty (hidden) | postal address on Privacy/Terms |
 | `VITE_ANALYTICS_SRC` | empty (off) | Umami tracking script |
 | `VITE_ANALYTICS_WEBSITE_ID` | empty (off) | Umami website ID. Analytics loads only when set **and** the visitor allows it in the cookie notice; only route names are sent. |

@@ -7,7 +7,7 @@ const api = process.env.IRIS_API_URL ?? 'http://127.0.0.1:8000'
 // Public, non-secret defaults. Override with env vars or apps/web/.env.production.local.
 const DEFAULTS: Record<string, string> = {
   VITE_SITE_URL: 'https://mail.example.com',
-  VITE_CONTACT_EMAIL: 'admin@example.com',
+  VITE_CONTACT_EMAIL: 'admin@meowlabs.id',
   VITE_CONTACT_ADDRESS: '', // postal address shown on Privacy/Terms; empty = hidden
   // Product branding baked into the bundle. A deployment can override all of
   // it at runtime with /branding.json (see src/brand.ts) — no rebuild needed.

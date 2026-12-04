@@ -27,6 +27,17 @@ pub const MAX_PREVIEW_TEXT: usize = 2_000_000;
 /// mailing list) must not pull an unbounded `Email/get`; the newest
 /// slice is still a useful conversation view.
 pub const MAX_THREAD_MESSAGES: usize = 200;
+/// Max messages fetched with bodies in one `Email/get` call while
+/// resolving a thread. One call still materializes its whole JSON
+/// answer, so the thread fetch is batched: a 200-message thread must
+/// never arrive as a single 200 MB response.
+pub const MAX_THREAD_FETCH_BATCH: usize = 20;
+/// Max total body bytes materialized for one thread fetch (text + HTML
+/// bodies summed over the fetched messages). Batches run newest first
+/// and stop once the budget is reached, so an over-budget thread still
+/// returns its newest slice — the same truncation as the message cap,
+/// but by bytes instead of count.
+pub const MAX_THREAD_BODY_BYTES: usize = 10_000_000;
 /// Max inbox messages with attachments one DMARC scan examines, newest
 /// first. A scan that walked the whole inbox would take minutes and
 /// download without bound; reports are recent mail, so the newest
@@ -59,6 +70,13 @@ pub const MAX_RECIPIENTS: usize = 50;
 pub const MAX_SUBJECT: usize = 998;
 /// Max body length in bytes.
 pub const MAX_BODY: usize = 1_000_000;
+/// Max composed HTML body length in bytes. Markup runs longer than the
+/// text it renders, so this is roomier than MAX_BODY, but it still has
+/// to fit inside MAX_COMPOSE_JSON_BYTES next to the attachments.
+pub const MAX_COMPOSE_HTML_BYTES: usize = 4_000_000;
+/// Max signature length in characters, per variant (plain text and
+/// HTML each). A signature is a sign-off, not a letter.
+pub const MAX_SIGNATURE_CHARS: usize = 10_000;
 /// Max threading header ids kept from In-Reply-To / References.
 pub const MAX_HEADER_IDS: usize = 20;
 /// Max length in bytes of one threading header id.
@@ -182,6 +200,15 @@ pub const MAX_CONTACTS_PER_USER: i64 = 500;
 pub const MAX_CONTACT_NAME_CHARS: usize = 100;
 /// Search terms are truncated to this many characters before going to SQL.
 pub const MAX_CONTACT_SEARCH_CHARS: usize = 100;
+
+// --- Aliases and catch-all -------------------------------------------
+// Alias management talks to the Stalwart management API with an admin
+// credential (see `crates/config`): every alias is one entry in the
+// account's server-side alias list, so the cap bounds both the IRIS
+// mirror rows and the server list a user can grow.
+
+/// Max mail aliases one user can own across all their mailboxes.
+pub const MAX_ALIASES_PER_USER: i64 = 20;
 /// Default page size for contact listing.
 pub const DEFAULT_CONTACTS_LIMIT: u32 = 50;
 /// Max page size a client may request for contact listing.
@@ -214,6 +241,8 @@ mod tests {
         assert_eq!(MAX_PREVIEW_TEXT, 2_000_000);
         assert_eq!(MAX_DESTROY_PER_CALL, 500);
         assert_eq!(MAX_THREAD_MESSAGES, 200);
+        assert_eq!(MAX_THREAD_FETCH_BATCH, 20);
+        assert_eq!(MAX_THREAD_BODY_BYTES, 10_000_000);
         assert_eq!(MAX_DMARC_SCAN_MESSAGES, 100);
         assert_eq!(MAX_DMARC_SCAN_ATTACHMENT_BYTES, 5_000_000);
         assert_eq!(MAX_DMARC_RECORDS_PER_REPORT, 5000);
@@ -222,6 +251,8 @@ mod tests {
         assert_eq!(MAX_RECIPIENTS, 50);
         assert_eq!(MAX_SUBJECT, 998);
         assert_eq!(MAX_BODY, 1_000_000);
+        assert_eq!(MAX_COMPOSE_HTML_BYTES, 4_000_000);
+        assert_eq!(MAX_SIGNATURE_CHARS, 10_000);
         assert_eq!(MAX_HEADER_IDS, 20);
         assert_eq!(MAX_HEADER_ID_LEN, 250);
         assert_eq!(SENDS_PER_HOUR, 100);
@@ -248,5 +279,6 @@ mod tests {
         assert_eq!(MAX_HTML_BODY_BYTES, 5_000_000);
         assert_eq!(HTML_BODY_TOKEN_TTL_SECS, 120);
         assert_eq!(MAX_PENDING_HTML_BODIES, 512);
+        assert_eq!(MAX_ALIASES_PER_USER, 20);
     }
 }

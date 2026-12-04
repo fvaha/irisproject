@@ -6,7 +6,7 @@ use axum::{
         sse::{KeepAlive, Sse},
         IntoResponse, Response,
     },
-    routing::{get, post},
+    routing::{delete, get, post},
     Extension, Json, Router,
 };
 use iris_auth as auth;
@@ -19,8 +19,8 @@ use iris_config::limits::{
 };
 use iris_config::Config;
 use iris_mail::{
-    extract_text_attachment, valid_label, Attachment, Compose, JmapClient, ListPage, MailError,
-    MessageDetail, ResendClient, View,
+    extract_text_attachment, valid_label, Attachment, BrevoClient, Compose, JmapClient, ListPage,
+    MailError, MessageDetail, Relay, RelayChain, ResendClient, View,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -28,17 +28,23 @@ use sqlx::SqlitePool;
 use std::{sync::Arc, time::Duration};
 
 mod admin;
+mod aliases;
+mod audit;
 mod cleanup;
 mod compose;
 mod contacts;
 mod dmarc;
 mod email_address;
 mod filters;
+mod heartbeat;
 mod html_body;
 mod integration_apps;
 mod integration_keys;
+mod linked_mailboxes;
 mod notify;
 mod organize;
+mod pending_sends;
+mod signatures;
 mod temp;
 mod transactional_email;
 mod turnstile;
@@ -63,8 +69,14 @@ pub(crate) struct AppState {
     /// task per subscribed mailbox, started on first subscribe and
     /// stopped when the last tab disconnects (see `notify`).
     mail_watch: notify::MailWatch,
-    /// Outbound relay for other domains (None = only local domains can be reached).
-    relay: Option<ResendClient>,
+    /// Outbound relay chain for other domains (None = only local
+    /// domains can be reached). Tries Resend first, then Brevo.
+    relay: Option<RelayChain>,
+    /// Integration apps registry, loaded from the database at startup
+    /// and refreshed by the admin app endpoints after every mutation,
+    /// so the send path and key creation always see the current
+    /// registry without a restart.
+    registry: tokio::sync::RwLock<Vec<integration_apps::IntegrationApp>>,
     /// One-time HTML bodies minted for the separate mail-content origin.
     /// Process-local; entries expire after `HTML_BODY_TOKEN_TTL_SECS`.
     html_bodies: html_body::HtmlBodyStore,
@@ -81,6 +93,43 @@ pub(crate) struct CurrentUser {
     pub(crate) user_id: String,
     pub(crate) email: String,
     pub(crate) creds: Creds,
+    /// The session behind this request: its row id and raw token. The
+    /// link/unlock handlers need both: a new app password is sealed
+    /// with the token and stored against the session row.
+    pub(crate) session_id: String,
+    pub(crate) session_token: String,
+    /// Unsealed per-mailbox credentials for this session:
+    /// (mailbox_id, creds), primary first. A linked mailbox with no
+    /// entry here is linked but not unlocked in this session.
+    pub(crate) mailbox_creds: Vec<(String, Creds)>,
+    /// Client IP as seen by the server (loopback requests trust
+    /// `X-Real-IP`, see `client_ip`). The audit trail records it with
+    /// each action; an empty string means the address was unavailable.
+    pub(crate) ip: String,
+}
+
+impl CurrentUser {
+    /// Credentials for one mailbox, or `None` when the mailbox is linked
+    /// but its app password was never minted for this session.
+    pub(crate) fn creds_for(&self, mailbox_id: &str) -> Option<&Creds> {
+        self.mailbox_creds
+            .iter()
+            .find(|(id, _)| id == mailbox_id)
+            .map(|(_, c)| c)
+    }
+}
+
+/// Credentials for a mailbox the user owns and unlocked this session.
+/// The primary mailbox always has credentials (the session was built on
+/// them); a linked mailbox without them answers 403 `mailbox_locked`,
+/// so the web can offer the unlock prompt instead of signing the user
+/// out (a 401 here would look like a dead session).
+pub(crate) fn mailbox_creds<'a>(
+    u: &'a CurrentUser,
+    mailbox_id: &str,
+) -> Result<&'a Creds, ApiError> {
+    u.creds_for(mailbox_id)
+        .ok_or(ApiError(StatusCode::FORBIDDEN, "mailbox_locked"))
 }
 
 pub(crate) type S = State<Arc<AppState>>;
@@ -119,10 +168,13 @@ impl From<MailError> for ApiError {
         match e {
             MailError::Auth => ApiError(StatusCode::UNAUTHORIZED, "unauthorized"),
             MailError::NotFound => ApiError(StatusCode::NOT_FOUND, "not_found"),
+            MailError::NotDraft => ApiError(StatusCode::BAD_REQUEST, "not_a_draft"),
             MailError::Rejected(_) => ApiError(StatusCode::UNPROCESSABLE_ENTITY, "send_rejected"),
+            MailError::Conflict(_) => ApiError(StatusCode::CONFLICT, "alias_taken"),
             MailError::NotEmpty => ApiError(StatusCode::CONFLICT, "folder_not_empty"),
-            // The mail server could not be reached at all.
-            MailError::Unavailable(_) => {
+            // The mail server could not be reached at all, or every
+            // relay in the chain answered with an error.
+            MailError::Unavailable(_) | MailError::RelayFailed(_) => {
                 ApiError(StatusCode::BAD_GATEWAY, "mail_server_unavailable")
             }
             // The mail server answered, but with something unexpected
@@ -160,6 +212,14 @@ async fn main() {
     let pool = iris_database::init_pool(&config.database_url)
         .await
         .expect("database");
+    // Seed the integration-apps tables from IRIS_INTEGRATION_APPS on
+    // first run (or the example registry when it is unset or invalid);
+    // a non-empty registry is never reseeded. Both the CLI below and
+    // the server read from these tables, so seeding happens first.
+    let registry_apps =
+        integration_apps::seed_registry(&pool, std::env::var("IRIS_INTEGRATION_APPS").ok())
+            .await
+            .expect("integration apps registry");
     let mut args = std::env::args().skip(1);
     let first_arg = args.next();
     if first_arg.as_deref() == Some("integration-key") {
@@ -183,12 +243,26 @@ async fn main() {
             .build()
             .expect("reqwest client"),
         mail_watch: notify::MailWatch::from_limits(),
-        relay: (!config.resend_api_key.is_empty()).then(|| {
-            ResendClient::with_endpoint(
-                config.resend_api_key.clone(),
-                config.resend_api_url.clone(),
-            )
-        }),
+        relay: {
+            // One provider per configured key, in try order: Resend
+            // first, Brevo second. No relay at all when neither key
+            // is set, so only local domains can be reached.
+            let mut providers = Vec::new();
+            if !config.resend_api_key.is_empty() {
+                providers.push(Relay::Resend(ResendClient::with_endpoint(
+                    config.resend_api_key.clone(),
+                    config.resend_api_url.clone(),
+                )));
+            }
+            if !config.brevo_api_key.is_empty() {
+                providers.push(Relay::Brevo(BrevoClient::with_endpoint(
+                    config.brevo_api_key.clone(),
+                    config.brevo_api_url.clone(),
+                )));
+            }
+            (!providers.is_empty()).then(|| RelayChain::new(providers))
+        },
+        registry: tokio::sync::RwLock::new(registry_apps),
         config: config.clone(),
     });
     if first_arg.as_deref() == Some("cleanup-once") {
@@ -203,10 +277,12 @@ async fn main() {
         }
     }
     tokio::spawn(cleanup::run(state.clone()));
+    tokio::spawn(pending_sends::run(state.clone()));
 
     let protected = Router::new()
         .route("/api/v1/session", get(session))
         .route("/api/v1/admin/summary", get(admin::summary))
+        .route("/api/v1/admin/audit", get(audit::list))
         .route("/api/v1/admin/users/:id/disable", post(admin::disable_user))
         .route("/api/v1/admin/users/:id/enable", post(admin::enable_user))
         .route(
@@ -218,11 +294,43 @@ async fn main() {
             post(admin::revoke_integration_key),
         )
         .route(
+            "/api/v1/admin/integration-keys",
+            post(admin::create_integration_key),
+        )
+        .route(
+            "/api/v1/admin/integration-apps",
+            get(admin::list_integration_apps).post(admin::create_integration_app),
+        )
+        .route(
+            "/api/v1/admin/integration-apps/:id",
+            axum::routing::put(admin::update_integration_app).delete(admin::delete_integration_app),
+        )
+        .route(
             "/api/v1/admin/temp-inboxes/:id/delete",
             post(admin::delete_temp_inbox),
         )
         .route("/auth/logout", post(logout))
         .route("/api/v1/mailboxes", get(mailboxes))
+        .route("/api/v1/mailboxes/link", post(linked_mailboxes::link))
+        .route(
+            "/api/v1/mailboxes/:mailbox_id/unlock",
+            post(linked_mailboxes::unlock),
+        )
+        .route(
+            "/api/v1/mailboxes/:mailbox_id/unlink",
+            post(linked_mailboxes::unlink),
+        )
+        .route(
+            "/api/v1/aliases",
+            get(aliases::list_aliases).post(aliases::create_alias),
+        )
+        .route("/api/v1/aliases/:id", delete(aliases::delete_alias))
+        .route("/api/v1/domains", get(aliases::list_domains))
+        .route("/api/v1/domains/catch-all", get(aliases::list_catch_alls))
+        .route(
+            "/api/v1/domains/:domain/catch-all",
+            get(aliases::get_catch_all).put(aliases::set_catch_all),
+        )
         .route("/api/v1/mailboxes/:mailbox_id/messages", get(list_messages))
         .route("/api/v1/mailboxes/:mailbox_id/events", get(mailbox_events))
         .route(
@@ -319,6 +427,14 @@ async fn main() {
             "/api/v1/mailboxes/:mailbox_id/send",
             post(compose::send).layer(DefaultBodyLimit::max(MAX_COMPOSE_JSON_BYTES)),
         )
+        .route(
+            "/api/v1/mailboxes/:mailbox_id/signature",
+            get(signatures::get).put(signatures::set),
+        )
+        .route(
+            "/api/v1/mailboxes/:mailbox_id/pending-sends/:id",
+            axum::routing::delete(pending_sends::undo),
+        )
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             require_session,
@@ -326,6 +442,7 @@ async fn main() {
 
     let app = Router::new()
         .route("/health", get(|| async { "OK" }))
+        .route("/heartbeat", get(heartbeat::heartbeat))
         .route("/ready", get(ready))
         .route("/auth/csrf", get(csrf))
         .route("/auth/login", post(login))
@@ -366,6 +483,7 @@ async fn main() {
         )
         .merge(protected)
         .layer(middleware::from_fn_with_state(state.clone(), require_csrf))
+        .layer(middleware::from_fn(csp_headers))
         .with_state(state);
 
     let addr = format!("{}:{}", config.host, config.port);
@@ -410,7 +528,7 @@ fn valid_reset_token(token: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-fn valid_dns_name(name: &str) -> bool {
+pub(crate) fn valid_dns_name(name: &str) -> bool {
     if name.is_empty() || name.len() > 253 || !name.is_ascii() {
         return false;
     }
@@ -515,6 +633,42 @@ async fn csrf(State(s): S, headers: HeaderMap) -> Response {
         Json(json!({ "csrf_token": token })),
     )
         .into_response()
+}
+
+/// Content-Security-Policy for every response the API serves. The app shell
+/// itself is served by the fronting web server (nginx on the VPS, Caddy in
+/// the one-package install), which must send this same header: the API
+/// never serves the shell, so it cannot vouch for it directly. No
+/// 'unsafe-inline' and no 'unsafe-eval' anywhere: the shell carries no
+/// inline script, handler or style (see apps/web/public/early.js). The hosts
+/// are the ones the shell actually loads: Turnstile (script + challenge
+/// frame) and Google Fonts (stylesheet + font files). Umami analytics is
+/// deliberately not allowlisted: its script host is deployment-specific
+/// and analytics stays off unless an operator configures it; enabling it
+/// needs its host added here and in the fronting server's header.
+/// frame-src carries 'self' for the mail body's srcdoc fallback (a srcdoc
+/// frame inherits the app origin, and without 'self' the policy would blank
+/// it). The fronting server's header must additionally allow the
+/// deployment's mail-content origin, so the separate-origin mail iframe
+/// (one-time token URL) can load: the API serves no framed document, so
+/// this const does not name that host.
+pub(crate) const CSP_HEADER_VALUE: &str = "default-src 'self'; script-src 'self' https://challenges.cloudflare.com; style-src 'self' https://fonts.googleapis.com; img-src 'self' data:; font-src 'self' https://fonts.gstatic.com; connect-src 'self'; frame-src 'self' https://challenges.cloudflare.com; object-src 'none'; base-uri 'self'; form-action 'self'";
+
+/// Stamps the CSP header on API responses. The one-time HTML mail body is
+/// excluded: it is a mail document rendered on the separate mail-content
+/// origin, and this policy would strip its inline styles. (The fronting
+/// server proxies that route to the mail-content host, whose own header
+/// already governs it.)
+async fn csp_headers(req: Request, next: Next) -> Response {
+    let is_html_body = req.uri().path().ends_with("/html-body");
+    let mut res = next.run(req).await;
+    if !is_html_body {
+        res.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            axum::http::HeaderValue::from_static(CSP_HEADER_VALUE),
+        );
+    }
+    res
 }
 
 /// Unsafe methods need a matching CSRF header+cookie, unless authenticated by a bearer
@@ -648,6 +802,17 @@ async fn login(
             sqlx::query("INSERT INTO rate_limit_events (id,subject_hash,action,occurred_at,outcome) VALUES (?,?,'login',?,'blocked')")
                 .bind(uuid::Uuid::new_v4().to_string()).bind(&ip_subject).bind(auth::now())
                 .execute(&s.pool).await?;
+            audit::record(
+                &s.pool,
+                None,
+                &email,
+                audit::LOGIN_FAILURE,
+                None,
+                None,
+                json!({}),
+                Some(&ip),
+            )
+            .await;
             return Err(ApiError(StatusCode::UNAUTHORIZED, "invalid_credentials"));
         }
         Err(e) => return Err(e.into()),
@@ -666,7 +831,7 @@ async fn login(
         .await?;
 
     let token = auth::new_token();
-    if let Err(e) = persist_login(
+    let user_id = match persist_login(
         &s,
         &email,
         &account_id,
@@ -677,13 +842,30 @@ async fn login(
     )
     .await
     {
-        // Don't leak a live app password when the session row never got written.
-        let _ = s
-            .jmap
-            .destroy_app_password(&email, &app_secret, &cred_id)
-            .await;
-        return Err(e);
-    }
+        Ok(user_id) => user_id,
+        Err(e) => {
+            // A disabled account is a failed login, not an infra error.
+            if e.1 == "account_disabled" {
+                audit::record(
+                    &s.pool,
+                    None,
+                    &email,
+                    audit::LOGIN_FAILURE,
+                    None,
+                    None,
+                    json!({"reason": "account_disabled"}),
+                    Some(&ip),
+                )
+                .await;
+            }
+            // Don't leak a live app password when the session row never got written.
+            let _ = s
+                .jmap
+                .destroy_app_password(&email, &app_secret, &cred_id)
+                .await;
+            return Err(e);
+        }
+    };
 
     // Session rotation: any session this browser already held is revoked, never reused.
     if let Some(old) = headers
@@ -693,6 +875,18 @@ async fn login(
     {
         revoke_by_token(&s, old).await;
     }
+
+    audit::record(
+        &s.pool,
+        Some(&user_id),
+        &email,
+        audit::LOGIN_SUCCESS,
+        Some("user"),
+        Some(&user_id),
+        json!({}),
+        Some(&ip),
+    )
+    .await;
 
     let secure = secure(&s);
     let mut resp = Json(json!({ "authenticated": true, "email": email })).into_response();
@@ -723,7 +917,7 @@ async fn persist_login(
     session_expiry: &chrono::DateTime<chrono::Utc>,
     app_secret: &str,
     cred_id: &str,
-) -> Result<(), ApiError> {
+) -> Result<String, ApiError> {
     let now = auth::now();
     let mut tx = s.pool.begin().await?;
     sqlx::query("INSERT INTO app_users (id,email,display_name,created_at,updated_at) VALUES (?,?,?,?,?) ON CONFLICT(email) DO UPDATE SET updated_at=excluded.updated_at")
@@ -747,7 +941,7 @@ async fn persist_login(
         .execute(&mut *tx).await?;
     tx.commit().await?;
 
-    Ok(())
+    Ok(user_id)
 }
 
 /// Revokes the session behind `token` and its mail app password (best effort).
@@ -773,6 +967,33 @@ async fn revoke_by_token(s: &AppState, token: &str) {
             tracing::warn!("app password revoke failed (expires on its own): {e}");
         }
     }
+    // Linked mailboxes unlocked in this session hold their own app
+    // passwords: destroy each, then drop the rows. Other sessions of
+    // the same user keep theirs (their rows belong to their session).
+    let linked: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT pm.email_address, c.mail_credential_sealed, c.mail_credential_id \
+         FROM session_mailbox_credentials c JOIN permanent_mailboxes pm ON pm.id=c.mailbox_id \
+         WHERE c.session_id=?",
+    )
+    .bind(&id)
+    .fetch_all(&s.pool)
+    .await
+    .unwrap_or_default();
+    for (mb_email, mb_sealed, mb_cred_id) in linked {
+        if let Some(pass) = auth::open(&s.config.session_secret, token, &mb_sealed) {
+            if let Err(e) = s
+                .jmap
+                .destroy_app_password(&mb_email, &pass, &mb_cred_id)
+                .await
+            {
+                tracing::warn!("linked app password revoke failed (expires on its own): {e}");
+            }
+        }
+    }
+    let _ = sqlx::query("DELETE FROM session_mailbox_credentials WHERE session_id=?")
+        .bind(&id)
+        .execute(&s.pool)
+        .await;
 }
 
 async fn require_session(
@@ -812,15 +1033,64 @@ async fn require_session(
         user: email.clone(),
         pass,
     };
+    // Per-mailbox credentials for this session: the primary first, then
+    // every linked mailbox unlocked in this session (unsealed with the
+    // same token). A linked mailbox with no row here stays locked until
+    // the user unlocks it with its password.
+    let mut by_mailbox = Vec::new();
+    if let Ok(Some(primary_id)) = sqlx::query_scalar::<_, String>(
+        "SELECT id FROM permanent_mailboxes WHERE user_id=? AND email_address=?",
+    )
+    .bind(&user_id)
+    .bind(&email)
+    .fetch_optional(&s.pool)
+    .await
+    {
+        by_mailbox.push((primary_id, creds.clone()));
+    }
+    if let Ok(linked) = sqlx::query_as::<_, (String, String, String)>(
+        "SELECT c.mailbox_id, c.mail_credential_sealed, pm.email_address \
+         FROM session_mailbox_credentials c JOIN permanent_mailboxes pm ON pm.id=c.mailbox_id \
+         WHERE c.session_id=?",
+    )
+    .bind(&session_id)
+    .fetch_all(&s.pool)
+    .await
+    {
+        for (mb_id, sealed, mb_email) in linked {
+            if let Some(pass) = auth::open(&s.config.session_secret, token, &sealed) {
+                by_mailbox.push((
+                    mb_id,
+                    Creds {
+                        user: mb_email,
+                        pass,
+                    },
+                ));
+            }
+        }
+    }
     let _ = sqlx::query("UPDATE auth_sessions SET last_seen_at=? WHERE id=?")
         .bind(auth::now())
         .bind(&session_id)
         .execute(&s.pool)
         .await;
+    // The client IP rides along for the audit trail. ConnectInfo is in
+    // the request extensions (the server runs with
+    // into_make_service_with_connect_info); a request without it
+    // records an empty IP instead of failing the session.
+    let ip = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| client_ip(c.0, &headers))
+        .unwrap_or_default();
     req.extensions_mut().insert(CurrentUser {
         user_id,
         email,
         creds,
+        session_id,
+        session_token: token.to_string(),
+        mailbox_creds: by_mailbox,
+        ip,
     });
     next.run(req).await
 }
@@ -835,7 +1105,13 @@ async fn session(State(s): S, Extension(u): Extension<CurrentUser>) -> Json<serd
     }))
 }
 
-async fn logout(State(s): S, headers: HeaderMap) -> ApiResult {
+async fn logout(
+    State(s): S,
+    headers: HeaderMap,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<std::net::SocketAddr>,
+    Extension(u): Extension<CurrentUser>,
+) -> ApiResult {
+    let ip = client_ip(peer, &headers);
     if let Some(token) = headers
         .get(header::COOKIE)
         .and_then(|h| h.to_str().ok())
@@ -843,6 +1119,17 @@ async fn logout(State(s): S, headers: HeaderMap) -> ApiResult {
     {
         revoke_by_token(&s, token).await;
     }
+    audit::record(
+        &s.pool,
+        Some(&u.user_id),
+        &u.email,
+        audit::LOGOUT,
+        Some("user"),
+        Some(&u.user_id),
+        json!({}),
+        Some(&ip),
+    )
+    .await;
     Ok((
         [(header::SET_COOKIE, auth::clear_cookie())],
         StatusCode::NO_CONTENT,
@@ -856,9 +1143,45 @@ async fn mailboxes(State(s): S, Extension(u): Extension<CurrentUser>) -> ApiResu
     ).bind(&u.user_id).fetch_all(&s.pool).await?;
     let list: Vec<_> = rows
         .into_iter()
-        .map(|(id, email, status)| json!({"id": id, "email_address": email, "status": status}))
+        .map(|(id, email, status)| {
+            json!({
+                "id": id,
+                "email_address": email,
+                "status": status,
+                // The primary is the mailbox this login signed in with;
+                // it can never be unlinked. `unlocked` tells the web
+                // whether this session holds the mailbox's app password.
+                "is_primary": email == u.email,
+                "unlocked": u.creds_for(&id).is_some(),
+            })
+        })
         .collect();
     Ok(Json(json!({ "mailboxes": list })).into_response())
+}
+
+/// A mailbox the user owns: its mail-server account id and its address.
+/// Compose also needs the address for the From header; most handlers
+/// only need the account id (see `owned_account`).
+pub(crate) struct OwnedMailbox {
+    pub(crate) account_id: String,
+    pub(crate) email: String,
+}
+
+pub(crate) async fn owned_mailbox(
+    s: &AppState,
+    u: &CurrentUser,
+    mailbox_id: &str,
+) -> Result<OwnedMailbox, ApiError> {
+    sqlx::query_as::<_, (String, String)>(
+        "SELECT mail_server_account_id, email_address FROM permanent_mailboxes \
+         WHERE id=? AND user_id=? AND status='active'",
+    )
+    .bind(mailbox_id)
+    .bind(&u.user_id)
+    .fetch_optional(&s.pool)
+    .await?
+    .map(|(account_id, email)| OwnedMailbox { account_id, email })
+    .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))
 }
 
 /// Ownership check: returns the mail-server account id only if the mailbox belongs to the user.
@@ -867,9 +1190,7 @@ pub(crate) async fn owned_account(
     u: &CurrentUser,
     mailbox_id: &str,
 ) -> Result<String, ApiError> {
-    sqlx::query_scalar("SELECT mail_server_account_id FROM permanent_mailboxes WHERE id=? AND user_id=? AND status='active'")
-        .bind(mailbox_id).bind(&u.user_id).fetch_optional(&s.pool).await?
-        .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))
+    Ok(owned_mailbox(s, u, mailbox_id).await?.account_id)
 }
 
 /// Fixed-window limiter for authenticated message reads, reusing the same
@@ -972,6 +1293,7 @@ async fn list_messages(
     Query(p): Query<Page>,
 ) -> ApiResult {
     let account = owned_account(&s, &u, &mailbox_id).await?;
+    let creds = mailbox_creds(&u, &mailbox_id)?;
     check_read_limit(&s, &u).await?;
     let limit = p
         .limit
@@ -988,8 +1310,8 @@ async fn list_messages(
     let (messages, total) = s
         .jmap
         .list_view(
-            &u.creds.user,
-            &u.creds.pass,
+            &creds.user,
+            &creds.pass,
             &account,
             view,
             ListPage {
@@ -1011,13 +1333,14 @@ async fn get_thread(
     Path((mailbox_id, thread_id)): Path<(String, String)>,
 ) -> ApiResult {
     let account = owned_account(&s, &u, &mailbox_id).await?;
+    let creds = mailbox_creds(&u, &mailbox_id)?;
     if !valid_message_id(&thread_id) {
         return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_request"));
     }
     check_read_limit(&s, &u).await?;
     let t = s
         .jmap
-        .get_thread(&u.creds.user, &u.creds.pass, &account, &thread_id)
+        .get_thread(&creds.user, &creds.pass, &account, &thread_id)
         .await?;
     Ok(Json(json!({ "thread": t })).into_response())
 }
@@ -1039,9 +1362,10 @@ async fn mailbox_events(
     Path(mailbox_id): Path<String>,
 ) -> Result<Response, ApiError> {
     let account = owned_account(&s, &u, &mailbox_id).await?;
+    let creds = mailbox_creds(&u, &mailbox_id)?;
     let rx = s
         .mail_watch
-        .subscribe(&s.jmap, &u.creds, &account, &u.user_id, &mailbox_id)
+        .subscribe(&s.jmap, creds, &account, &u.user_id, &mailbox_id)
         .await?;
     // `x-accel-buffering: no` keeps nginx (and other buffering proxies)
     // from holding the stream until it ends, which for SSE is never.
@@ -1068,13 +1392,14 @@ async fn get_message(
     Path((mailbox_id, message_id)): Path<(String, String)>,
 ) -> ApiResult {
     let account = owned_account(&s, &u, &mailbox_id).await?;
+    let creds = mailbox_creds(&u, &mailbox_id)?;
     if !valid_message_id(&message_id) {
         return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_request"));
     }
     check_read_limit(&s, &u).await?;
     let m = s
         .jmap
-        .get_message(&u.creds.user, &u.creds.pass, &account, &message_id)
+        .get_message(&creds.user, &creds.pass, &account, &message_id)
         .await?;
     Ok(Json(json!({ "message": m })).into_response())
 }
@@ -1236,15 +1561,16 @@ async fn get_message_raw(
     Path((mailbox_id, message_id)): Path<(String, String)>,
 ) -> ApiResult {
     let account = owned_account(&s, &u, &mailbox_id).await?;
+    let creds = mailbox_creds(&u, &mailbox_id)?;
     if !valid_message_id(&message_id) {
         return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_request"));
     }
     check_read_limit(&s, &u).await?;
     let m = s
         .jmap
-        .get_message(&u.creds.user, &u.creds.pass, &account, &message_id)
+        .get_message(&creds.user, &creds.pass, &account, &message_id)
         .await?;
-    raw_response(&s, &u.creds.user, &u.creds.pass, &account, &m).await
+    raw_response(&s, &creds.user, &creds.pass, &account, &m).await
 }
 
 /// Body for minting a one-time HTML render URL.
@@ -1282,13 +1608,14 @@ async fn mint_html_body_token(
         ));
     }
     let account = owned_account(&s, &u, &mailbox_id).await?;
+    let creds = mailbox_creds(&u, &mailbox_id)?;
     if !valid_message_id(&message_id) {
         return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_request"));
     }
     check_read_limit(&s, &u).await?;
     let m = s
         .jmap
-        .get_message(&u.creds.user, &u.creds.pass, &account, &message_id)
+        .get_message(&creds.user, &creds.pass, &account, &message_id)
         .await?;
     let html = m
         .html_body
@@ -1346,23 +1673,16 @@ async fn get_attachment(
     Path((mailbox_id, message_id, attachment_id)): Path<(String, String, String)>,
 ) -> ApiResult {
     let account = owned_account(&s, &u, &mailbox_id).await?;
+    let creds = mailbox_creds(&u, &mailbox_id)?;
     if !valid_message_id(&message_id) || !valid_part_id(&attachment_id) {
         return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_request"));
     }
     check_read_limit(&s, &u).await?;
     let m = s
         .jmap
-        .get_message(&u.creds.user, &u.creds.pass, &account, &message_id)
+        .get_message(&creds.user, &creds.pass, &account, &message_id)
         .await?;
-    attachment_response(
-        &s,
-        &u.creds.user,
-        &u.creds.pass,
-        &account,
-        &m,
-        &attachment_id,
-    )
-    .await
+    attachment_response(&s, &creds.user, &creds.pass, &account, &m, &attachment_id).await
 }
 
 async fn get_attachment_preview(
@@ -1371,23 +1691,16 @@ async fn get_attachment_preview(
     Path((mailbox_id, message_id, attachment_id)): Path<(String, String, String)>,
 ) -> ApiResult {
     let account = owned_account(&s, &u, &mailbox_id).await?;
+    let creds = mailbox_creds(&u, &mailbox_id)?;
     if !valid_message_id(&message_id) || !valid_part_id(&attachment_id) {
         return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_request"));
     }
     check_read_limit(&s, &u).await?;
     let m = s
         .jmap
-        .get_message(&u.creds.user, &u.creds.pass, &account, &message_id)
+        .get_message(&creds.user, &creds.pass, &account, &message_id)
         .await?;
-    attachment_preview_response(
-        &s,
-        &u.creds.user,
-        &u.creds.pass,
-        &account,
-        &m,
-        &attachment_id,
-    )
-    .await
+    attachment_preview_response(&s, &creds.user, &creds.pass, &account, &m, &attachment_id).await
 }
 
 #[cfg(test)]
@@ -1498,7 +1811,8 @@ mod password_reset_webhook_tests {
             organize_lock: tokio::sync::Mutex::new(()),
             jmap: JmapClient::new("http://127.0.0.1:9".into()),
             http: reqwest::Client::new(),
-            relay,
+            relay: relay.map(|client| RelayChain::new(vec![Relay::Resend(client)])),
+            registry: tokio::sync::RwLock::new(integration_apps::default_registry()),
             html_bodies: html_body::HtmlBodyStore::new(),
             mail_watch: notify::MailWatch::from_limits(),
             config: Config {
@@ -1511,6 +1825,11 @@ mod password_reset_webhook_tests {
                 turnstile_hostnames: Vec::new(),
                 turnstile_siteverify_url: String::new(),
                 stalwart_api_url: "http://127.0.0.1:9".into(),
+                stalwart_management_url: "http://127.0.0.1:9".into(),
+                stalwart_admin_user: String::new(),
+                stalwart_admin_password: String::new(),
+                heartbeat_mailbox_user: String::new(),
+                heartbeat_mailbox_password: String::new(),
                 temp_inbox_domain: "example.test".into(),
                 temp_inbox_default_expiry_hours: 1,
                 temp_inbox_mail_user: String::new(),
@@ -1518,6 +1837,7 @@ mod password_reset_webhook_tests {
                 send_local_domains: vec![],
                 send_external: false,
                 resend_api_key: "test-resend-key".into(),
+                brevo_api_key: String::new(),
                 integration_email_from: "no-reply@example.com".into(),
                 integration_email_enabled: true,
                 password_reset_service_token: service_key.into(),
@@ -1525,6 +1845,7 @@ mod password_reset_webhook_tests {
                 password_reset_email_to: recipient.into(),
                 password_reset_public_origin: origin.into(),
                 resend_api_url: String::new(),
+                brevo_api_url: String::new(),
                 mail_content_origin: String::new(),
                 admin_emails: Vec::new(),
             },
@@ -1752,6 +2073,62 @@ mod password_reset_webhook_tests {
             assert_eq!(response.status(), StatusCode::ACCEPTED, "{path} must serve");
             relay.task.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn csp_header_is_set_on_api_responses_but_not_on_mail_bodies() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+        // The middleware on its own: the policy must be the strict one
+        // (no 'unsafe-inline', no 'unsafe-eval'), and the one-time HTML
+        // mail body must never carry it (it renders on the separate
+        // mail-content origin, where this policy would strip its styles).
+        let app = Router::new()
+            .route("/health", get(|| async { "OK" }))
+            .route(
+                "/api/v1/mailboxes/mb/messages/m/html-body",
+                get(|| async { "<p>mail</p>" }),
+            )
+            .layer(middleware::from_fn(csp_headers));
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/health")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let csp = res
+            .headers()
+            .get(header::CONTENT_SECURITY_POLICY)
+            .expect("CSP header on API responses")
+            .to_str()
+            .unwrap();
+        assert_eq!(csp, CSP_HEADER_VALUE);
+        assert!(csp.contains("default-src 'self'"), "{csp}");
+        assert!(
+            csp.contains("frame-src 'self'"),
+            "the mail srcdoc fallback needs 'self' in frame-src: {csp}"
+        );
+        assert!(
+            !csp.contains("unsafe-inline") && !csp.contains("unsafe-eval"),
+            "{csp}"
+        );
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/mailboxes/mb/messages/m/html-body")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            res.headers().get(header::CONTENT_SECURITY_POLICY).is_none(),
+            "the mail body must not carry the app-shell policy"
+        );
     }
 
     #[tokio::test]
@@ -2216,6 +2593,7 @@ mod read_limit_tests {
             jmap: JmapClient::new("http://127.0.0.1:9".into()),
             http: reqwest::Client::new(),
             relay: None,
+            registry: tokio::sync::RwLock::new(integration_apps::default_registry()),
             html_bodies: html_body::HtmlBodyStore::new(),
             mail_watch: notify::MailWatch::from_limits(),
             config: Config {
@@ -2228,6 +2606,11 @@ mod read_limit_tests {
                 turnstile_hostnames: Vec::new(),
                 turnstile_siteverify_url: String::new(),
                 stalwart_api_url: "http://127.0.0.1:9".into(),
+                stalwart_management_url: "http://127.0.0.1:9".into(),
+                stalwart_admin_user: String::new(),
+                stalwart_admin_password: String::new(),
+                heartbeat_mailbox_user: String::new(),
+                heartbeat_mailbox_password: String::new(),
                 temp_inbox_domain: "example.test".into(),
                 temp_inbox_default_expiry_hours: 1,
                 temp_inbox_mail_user: String::new(),
@@ -2235,6 +2618,7 @@ mod read_limit_tests {
                 send_local_domains: vec![],
                 send_external: false,
                 resend_api_key: String::new(),
+                brevo_api_key: String::new(),
                 integration_email_from: "no-reply@example.com".into(),
                 integration_email_enabled: false,
                 password_reset_service_token: String::new(),
@@ -2242,6 +2626,7 @@ mod read_limit_tests {
                 password_reset_email_to: String::new(),
                 password_reset_public_origin: String::new(),
                 resend_api_url: String::new(),
+                brevo_api_url: String::new(),
                 mail_content_origin: String::new(),
                 admin_emails: Vec::new(),
             },
@@ -2256,6 +2641,10 @@ mod read_limit_tests {
                 user: id.to_string(),
                 pass: "secret".into(),
             },
+            session_id: "sess-1".into(),
+            session_token: "tok-1".into(),
+            ip: "127.0.0.1".into(),
+            mailbox_creds: vec![],
         }
     }
 
@@ -2710,7 +3099,8 @@ mod handler_integration_tests {
             organize_lock: tokio::sync::Mutex::new(()),
             jmap: JmapClient::new(jmap.base_url.clone()),
             http: reqwest::Client::new(),
-            relay,
+            relay: relay.map(|client| RelayChain::new(vec![Relay::Resend(client)])),
+            registry: tokio::sync::RwLock::new(integration_apps::default_registry()),
             html_bodies: html_body::HtmlBodyStore::new(),
             mail_watch: notify::MailWatch::from_limits(),
             config: Config {
@@ -2723,6 +3113,11 @@ mod handler_integration_tests {
                 turnstile_hostnames: Vec::new(),
                 turnstile_siteverify_url: String::new(),
                 stalwart_api_url: "http://127.0.0.1:9".into(),
+                stalwart_management_url: "http://127.0.0.1:9".into(),
+                stalwart_admin_user: String::new(),
+                stalwart_admin_password: String::new(),
+                heartbeat_mailbox_user: String::new(),
+                heartbeat_mailbox_password: String::new(),
                 temp_inbox_domain: "example.test".into(),
                 temp_inbox_default_expiry_hours: 1,
                 temp_inbox_mail_user: String::new(),
@@ -2730,6 +3125,7 @@ mod handler_integration_tests {
                 send_local_domains: vec!["example.com".into()],
                 send_external: false,
                 resend_api_key: "test-resend-key".into(),
+                brevo_api_key: String::new(),
                 integration_email_from: "no-reply@example.com".into(),
                 integration_email_enabled: false,
                 password_reset_service_token: String::new(),
@@ -2737,6 +3133,7 @@ mod handler_integration_tests {
                 password_reset_email_to: String::new(),
                 password_reset_public_origin: String::new(),
                 resend_api_url: String::new(),
+                brevo_api_url: String::new(),
                 mail_content_origin: String::new(),
                 admin_emails: Vec::new(),
             },
@@ -2751,6 +3148,18 @@ mod handler_integration_tests {
                 user: "alice@example.com".into(),
                 pass: "secret".into(),
             },
+            session_id: "sess-1".into(),
+            session_token: "tok-1".into(),
+            ip: "127.0.0.1".into(),
+            // The test mailbox `mbx-1` (see `state()` below) is unlocked
+            // for this session, the way the middleware would load it.
+            mailbox_creds: vec![(
+                "mbx-1".to_string(),
+                Creds {
+                    user: "alice@example.com".into(),
+                    pass: "secret".into(),
+                },
+            )],
         }
     }
 
@@ -2802,32 +3211,60 @@ mod handler_integration_tests {
         json!({"id": id, "from": [{"email": "a@example.com"}], "to": [{"email": "alice@example.com"}], "subject": subject, "preview": "p", "receivedAt": "2026-11-04T00:00:00Z", "keywords": {"$seen": true}, "size": 100, "hasAttachment": false})
     }
 
-    /// Compose -> relay -> store_sent fails: the message is already
-    /// delivered, so the handler must still answer success, report the
-    /// failed copy honestly (`sent_copy: false`), and still log the send.
+    /// A queued send goes out from the sweeper, not the request: the
+    /// handler answers pending at once (no relay call, no rate-limit
+    /// row), and the dispatcher delivers it once due.
+    async fn make_due(pool: &SqlitePool, id: &str) {
+        sqlx::query("UPDATE pending_sends SET send_at='2000-01-01T00:00:00+00:00' WHERE id=?")
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    async fn queue_send(s: &Arc<AppState>, to: &str) -> Value {
+        let resp = compose::send(
+            State(s.clone()),
+            Extension(user()),
+            Path("mbx-1".into()),
+            compose_body(to),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = body_json(resp).await;
+        assert_eq!(v["pending"], true);
+        assert!(v["id"].is_string());
+        assert!(v["send_at"].is_string());
+        v
+    }
+
+    /// Compose -> queue -> sweep -> relay -> store_sent fails: the message
+    /// is already delivered, so the dispatcher deletes the row anyway and
+    /// logs the failed copy; the failed copy really was an Email/set into
+    /// Sent, not a skip.
     #[tokio::test]
-    async fn relay_send_reports_sent_copy_false_when_store_sent_fails() {
+    async fn relay_send_dispatches_from_queue_and_survives_failed_sent_copy() {
         let jmap = fake_jmap(JmapScript {
             email_set: EmailSet::NotCreated,
             ..Default::default()
         })
         .await;
         let s = test_state(&jmap, Some(relay(&jmap))).await;
-        let resp = compose::send(
-            State(s.clone()),
-            Extension(user()),
-            Path("mbx-1".into()),
-            compose_body("bob@example.test"),
-        )
-        .await
-        .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let v = body_json(resp).await;
-        assert_eq!(v["sent"], true);
-        assert_eq!(v["sent_copy"], false);
+        let v = queue_send(&s, "bob@example.test").await;
+        assert_eq!(jmap.relay_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(send_count(&s.pool).await, 0);
+        let id = v["id"].as_str().unwrap();
+        make_due(&s.pool, id).await;
+        crate::pending_sends::sweep_once(&s).await.unwrap();
         assert_eq!(jmap.relay_calls.load(Ordering::SeqCst), 1);
         assert_eq!(send_count(&s.pool).await, 1);
-        // The failed copy really was an Email/set into Sent, not a skip.
+        let gone: Option<String> = sqlx::query_scalar("SELECT id FROM pending_sends WHERE id=?")
+            .bind(id)
+            .fetch_optional(&s.pool)
+            .await
+            .unwrap();
+        assert_eq!(gone, None);
         let reqs = jmap.requests.lock().unwrap();
         let set = reqs
             .iter()
@@ -2844,66 +3281,71 @@ mod handler_integration_tests {
     }
 
     #[tokio::test]
-    async fn relay_send_reports_sent_copy_true_when_store_sent_succeeds() {
+    async fn relay_send_dispatches_from_queue_with_sent_copy() {
         let jmap = fake_jmap(JmapScript::default()).await;
         let s = test_state(&jmap, Some(relay(&jmap))).await;
-        let resp = compose::send(
-            State(s.clone()),
-            Extension(user()),
-            Path("mbx-1".into()),
-            compose_body("bob@example.test"),
-        )
-        .await
-        .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let v = body_json(resp).await;
-        assert_eq!(v["sent"], true);
-        assert_eq!(v["sent_copy"], true);
+        let v = queue_send(&s, "bob@example.test").await;
+        assert_eq!(jmap.relay_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(send_count(&s.pool).await, 0);
+        let id = v["id"].as_str().unwrap();
+        make_due(&s.pool, id).await;
+        crate::pending_sends::sweep_once(&s).await.unwrap();
         assert_eq!(jmap.relay_calls.load(Ordering::SeqCst), 1);
         assert_eq!(send_count(&s.pool).await, 1);
+        let gone: Option<String> = sqlx::query_scalar("SELECT id FROM pending_sends WHERE id=?")
+            .bind(id)
+            .fetch_optional(&s.pool)
+            .await
+            .unwrap();
+        assert_eq!(gone, None);
     }
 
-    /// The hourly send quota is enforced before any relay or JMAP call:
-    /// the 101st send in an hour is refused and nothing is delivered.
+    /// The hourly send quota is enforced at dispatch time, not queue time:
+    /// the 101st send in an hour still queues (nothing is delivered yet),
+    /// and the sweeper leaves it pending without touching the relay or JMAP.
     #[tokio::test]
-    async fn send_quota_refuses_at_cap_without_relay_or_jmap() {
+    async fn send_quota_at_cap_queues_but_never_dispatches() {
         let jmap = fake_jmap(JmapScript::default()).await;
         let s = test_state(&jmap, Some(relay(&jmap))).await;
         seed_sends(&s.pool, SENDS_PER_HOUR).await;
-        let err = compose::send(
-            State(s.clone()),
-            Extension(user()),
-            Path("mbx-1".into()),
-            compose_body("bob@example.com"),
-        )
-        .await
-        .expect_err("100 sends in the last hour must refuse the 101st");
-        assert_eq!(err.0, StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(err.1, "too_many_sends");
+        let v = queue_send(&s, "bob@example.com").await;
         assert_eq!(jmap.relay_calls.load(Ordering::SeqCst), 0);
         assert!(jmap.requests.lock().unwrap().is_empty());
         assert_eq!(send_count(&s.pool).await, SENDS_PER_HOUR);
+        let id = v["id"].as_str().unwrap();
+        make_due(&s.pool, id).await;
+        crate::pending_sends::sweep_once(&s).await.unwrap();
+        assert_eq!(jmap.relay_calls.load(Ordering::SeqCst), 0);
+        assert!(jmap.requests.lock().unwrap().is_empty());
+        assert_eq!(send_count(&s.pool).await, SENDS_PER_HOUR);
+        let status: String = sqlx::query_scalar("SELECT status FROM pending_sends WHERE id=?")
+            .bind(id)
+            .fetch_one(&s.pool)
+            .await
+            .unwrap();
+        assert_eq!(status, "pending");
     }
 
     /// A local recipient with no relay goes through JMAP submission, which
-    /// files Sent atomically: `sent_copy` is always true on that path.
+    /// files Sent atomically: the sweeper submits Email/set +
+    /// EmailSubmission/set in one batch once the row is due.
     #[tokio::test]
-    async fn local_send_via_jmap_files_sent_copy() {
+    async fn local_send_dispatches_from_queue_via_jmap() {
         let jmap = fake_jmap(JmapScript::default()).await;
         let s = test_state(&jmap, None).await;
-        let resp = compose::send(
-            State(s.clone()),
-            Extension(user()),
-            Path("mbx-1".into()),
-            compose_body("alice@example.com"),
-        )
-        .await
-        .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let v = body_json(resp).await;
-        assert_eq!(v["sent"], true);
-        assert_eq!(v["sent_copy"], true);
+        let v = queue_send(&s, "alice@example.com").await;
         assert_eq!(jmap.relay_calls.load(Ordering::SeqCst), 0);
+        let id = v["id"].as_str().unwrap();
+        make_due(&s.pool, id).await;
+        crate::pending_sends::sweep_once(&s).await.unwrap();
+        assert_eq!(jmap.relay_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(send_count(&s.pool).await, 1);
+        let gone: Option<String> = sqlx::query_scalar("SELECT id FROM pending_sends WHERE id=?")
+            .bind(id)
+            .fetch_optional(&s.pool)
+            .await
+            .unwrap();
+        assert_eq!(gone, None);
         let reqs = jmap.requests.lock().unwrap();
         let batch = reqs
             .iter()

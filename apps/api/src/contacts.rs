@@ -284,6 +284,7 @@ mod tests {
             jmap: JmapClient::new("http://127.0.0.1:9".into()),
             http: reqwest::Client::new(),
             relay: None,
+            registry: tokio::sync::RwLock::new(crate::integration_apps::default_registry()),
             html_bodies: html_body::HtmlBodyStore::new(),
             mail_watch: crate::notify::MailWatch::from_limits(),
             config: Config {
@@ -297,6 +298,11 @@ mod tests {
                 turnstile_hostnames: Vec::new(),
                 turnstile_siteverify_url: String::new(),
                 stalwart_api_url: "http://127.0.0.1:9".into(),
+                stalwart_management_url: "http://127.0.0.1:9".into(),
+                stalwart_admin_user: String::new(),
+                stalwart_admin_password: String::new(),
+                heartbeat_mailbox_user: String::new(),
+                heartbeat_mailbox_password: String::new(),
                 temp_inbox_domain: "example.test".into(),
                 temp_inbox_default_expiry_hours: 1,
                 temp_inbox_mail_user: String::new(),
@@ -304,6 +310,7 @@ mod tests {
                 send_local_domains: vec![],
                 send_external: false,
                 resend_api_key: String::new(),
+                brevo_api_key: String::new(),
                 integration_email_from: "no-reply@example.com".into(),
                 integration_email_enabled: false,
                 password_reset_service_token: String::new(),
@@ -311,6 +318,7 @@ mod tests {
                 password_reset_email_to: String::new(),
                 password_reset_public_origin: String::new(),
                 resend_api_url: String::new(),
+                brevo_api_url: String::new(),
                 mail_content_origin: String::new(),
             },
         })
@@ -324,6 +332,10 @@ mod tests {
                 user: id.to_string(),
                 pass: "secret".into(),
             },
+            session_id: "sess-1".into(),
+            session_token: "tok-1".into(),
+            ip: "127.0.0.1".into(),
+            mailbox_creds: vec![],
         }
     }
 

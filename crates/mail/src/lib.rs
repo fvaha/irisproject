@@ -2,18 +2,28 @@
 //! (never an admin credential), per TRD §5.
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use iris_config::limits::{
-    MAX_CLEAR_KEYWORD_BATCHES, MAX_DESTROY_PER_CALL, MAX_PREVIEW_TEXT, MAX_THREAD_MESSAGES,
+    MAX_CLEAR_KEYWORD_BATCHES, MAX_DESTROY_PER_CALL, MAX_PREVIEW_TEXT, MAX_THREAD_BODY_BYTES,
+    MAX_THREAD_FETCH_BATCH, MAX_THREAD_MESSAGES,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
 use thiserror::Error;
 
+pub mod admin;
 pub mod dmarc;
+pub mod html;
 
 #[derive(Debug, Error)]
 pub enum MailError {
     #[error("mail server unavailable: {0}")]
     Unavailable(String),
+    /// The relay answered with an HTTP error (auth failure, rate
+    /// limit, server error): a definitive refusal, so another relay
+    /// may succeed. Transport errors (no HTTP response at all) stay
+    /// `Unavailable`: the outcome is unknown there, and retrying
+    /// elsewhere could double-send.
+    #[error("relay failed: {0}")]
+    RelayFailed(String),
     #[error("authentication failed")]
     Auth,
     #[error("not found")]
@@ -23,9 +33,18 @@ pub enum MailError {
     /// The mail server refused to send (e.g. recipient rejected).
     #[error("rejected: {0}")]
     Rejected(String),
+    /// The mail server refused a change because the address is already
+    /// in use by another account (alias creation).
+    #[error("conflict: {0}")]
+    Conflict(String),
     /// A folder still holds messages, so it cannot be deleted.
     #[error("folder is not empty")]
     NotEmpty,
+    /// The id a save/send wanted to replace is a real message, not a
+    /// draft. Destroying it would delete mail the user never meant to
+    /// discard; the caller must refuse instead.
+    #[error("not a draft")]
+    NotDraft,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -205,6 +224,11 @@ pub struct Compose {
     pub bcc: Vec<String>,
     pub subject: String,
     pub text: String,
+    /// Sanitized HTML body, if the user composed in rich-text mode.
+    /// `None` means plain text only. When present, the message is sent
+    /// as multipart/alternative (text + HTML) and the text part is
+    /// always present too.
+    pub html: Option<String>,
     pub in_reply_to: Option<String>,
     pub references: Vec<String>,
     /// Files to attach. Bytes are already validated and bounded by the API
@@ -236,7 +260,7 @@ pub struct JmapClient {
 }
 
 const USING: [&str; 2] = ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"];
-const USING_STALWART: [&str; 2] = ["urn:ietf:params:jmap:core", "urn:stalwart:jmap"];
+pub(crate) const USING_STALWART: [&str; 2] = ["urn:ietf:params:jmap:core", "urn:stalwart:jmap"];
 const USING_SIEVE: [&str; 2] = ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:sieve"];
 const USING_SUBMIT: [&str; 3] = [
     "urn:ietf:params:jmap:core",
@@ -1140,6 +1164,41 @@ impl JmapClient {
         }
     }
 
+    /// Whether the message `id` is a draft this account may replace.
+    /// Returns `Ok(true)` when the id may be destroyed, `Ok(false)`
+    /// when it does not exist (the draft was deleted elsewhere; the
+    /// caller saves fresh instead), and `Err(MailError::NotDraft)`
+    /// when it exists but is not a draft.
+    ///
+    /// The web opens a non-draft message in the draft composer when it
+    /// surfaces through an expanded Drafts conversation (the thread
+    /// fetch is account-wide), so an autosave would otherwise destroy
+    /// the original in the same `Email/set` that creates its
+    /// replacement. The check sits here, at the shared choke point,
+    /// so the save, send, and Sent-copy paths are all guarded.
+    pub async fn is_replaceable_draft(
+        &self,
+        user: &str,
+        pass: &str,
+        account: &str,
+        drafts: &str,
+        id: &str,
+    ) -> Result<bool, MailError> {
+        let r = self
+            .call(
+                user,
+                pass,
+                json!([["Email/get", {"accountId": account, "ids": [id],
+                "properties": ["mailboxIds", "keywords"]}, "g"]]),
+            )
+            .await?;
+        match r[0]["list"].get(0) {
+            None => Ok(false),
+            Some(e) if is_draft_email(e, drafts) => Ok(true),
+            Some(_) => Err(MailError::NotDraft),
+        }
+    }
+
     /// Saves a draft (replacing `replace` if given) and returns the new draft id.
     pub async fn save_draft(
         &self,
@@ -1150,12 +1209,24 @@ impl JmapClient {
         replace: Option<&str>,
     ) -> Result<String, MailError> {
         let drafts = self.folder_id(user, pass, account, "drafts").await?;
+        // The id being replaced must really be a draft; a real message
+        // is refused (see `is_replaceable_draft`). A missing id just
+        // means the draft was deleted elsewhere, so save fresh.
+        let mut destroy: Option<&str> = None;
+        if let Some(old) = replace {
+            if self
+                .is_replaceable_draft(user, pass, account, &drafts, old)
+                .await?
+            {
+                destroy = Some(old);
+            }
+        }
         let uploaded = self
             .upload_attachments(user, pass, account, &c.attachments)
             .await?;
         let mut set =
             json!({"accountId": account, "create": {"n": email_json(c, &drafts, &uploaded)}});
-        if let Some(old) = replace {
+        if let Some(old) = destroy {
             set["destroy"] = json!([old]);
         }
         let r = self
@@ -1186,13 +1257,23 @@ impl JmapClient {
         };
         let (drafts, sent) = (id_of("drafts")?, id_of("sent")?);
         let identity = self.identity(user, pass, account, &c.from).await?;
+        // The draft being replaced must really be a draft; see save_draft.
+        let mut destroy: Option<&str> = None;
+        if let Some(old) = draft {
+            if self
+                .is_replaceable_draft(user, pass, account, &drafts, old)
+                .await?
+            {
+                destroy = Some(old);
+            }
+        }
         // Uploads first: if one fails, no Email/set runs and nothing is sent.
         let uploaded = self
             .upload_attachments(user, pass, account, &c.attachments)
             .await?;
         let mut email_set =
             json!({"accountId": account, "create": {"n": email_json(c, &drafts, &uploaded)}});
-        if let Some(old) = draft {
+        if let Some(old) = destroy {
             email_set["destroy"] = json!([old]);
         }
         let r = self.call_using(user, pass, &USING_SUBMIT, json!([
@@ -1231,13 +1312,24 @@ impl JmapClient {
         draft: Option<&str>,
     ) -> Result<(), MailError> {
         let sent = self.folder_id(user, pass, account, "sent").await?;
+        // The draft being replaced must really be a draft; see save_draft.
+        let mut destroy: Option<&str> = None;
+        if let Some(old) = draft {
+            let drafts = self.folder_id(user, pass, account, "drafts").await?;
+            if self
+                .is_replaceable_draft(user, pass, account, &drafts, old)
+                .await?
+            {
+                destroy = Some(old);
+            }
+        }
         let uploaded = self
             .upload_attachments(user, pass, account, &c.attachments)
             .await?;
         let mut e = email_json(c, &sent, &uploaded);
         e["keywords"] = json!({"$seen": true});
         let mut set = json!({"accountId": account, "create": {"n": e}});
-        if let Some(old) = draft {
+        if let Some(old) = destroy {
             set["destroy"] = json!([old]);
         }
         let r = self
@@ -1353,6 +1445,14 @@ impl JmapClient {
     /// first (verified against the local server), so the tail of an
     /// over-long thread is its newest slice; the fetched details are
     /// still sorted by `receivedAt` below rather than trusting that.
+    ///
+    /// Bodies arrive in batches of `MAX_THREAD_FETCH_BATCH`, newest
+    /// first, and stop once the materialized body bytes reach
+    /// `MAX_THREAD_BODY_BYTES`. One `Email/get` still materializes its
+    /// whole JSON answer, so a single call over all ids could hand the
+    /// API a 200-message by 1 MB response (over 200 MB on a ~12 MB
+    /// process). An over-budget thread returns its newest slice up to
+    /// the budget — the same truncation as the message cap, by bytes.
     pub async fn get_thread(
         &self,
         user: &str,
@@ -1377,28 +1477,41 @@ impl JmapClient {
         if ids.is_empty() {
             return Err(MailError::NotFound);
         }
-        let ids: Vec<&str> = if ids.len() > MAX_THREAD_MESSAGES {
-            ids[ids.len() - MAX_THREAD_MESSAGES..].to_vec()
+        let ids: &[&str] = if ids.len() > MAX_THREAD_MESSAGES {
+            &ids[ids.len() - MAX_THREAD_MESSAGES..]
         } else {
-            ids
+            &ids
         };
-        let r = self
-            .call(
-                user,
-                pass,
-                json!([["Email/get", {"accountId": account, "ids": ids,
-                "properties": detail_props(), "fetchTextBodyValues": true, "fetchHTMLBodyValues": true,
-                "fetchAllBodyValues": true,
-                "maxBodyValueBytes": 1_000_000}, "g"]]),
-            )
-            .await?;
-        let details: Vec<MessageDetail> = r[0]["list"]
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .iter()
-            .map(detail_from_email)
-            .collect();
+        let mut details: Vec<MessageDetail> = Vec::new();
+        let mut body_bytes = 0usize;
+        // Newest first: `rchunks` yields the tail first, so the budget
+        // is spent on the newest messages. A batch that crosses the
+        // budget is still kept whole; the loop only stops before the
+        // next (older) batch.
+        for batch in ids.rchunks(MAX_THREAD_FETCH_BATCH) {
+            let r = self
+                .call(
+                    user,
+                    pass,
+                    json!([["Email/get", {"accountId": account, "ids": batch,
+                    "properties": detail_props(), "fetchTextBodyValues": true, "fetchHTMLBodyValues": true,
+                    "fetchAllBodyValues": true,
+                    "maxBodyValueBytes": 1_000_000}, "g"]]),
+                )
+                .await?;
+            let batch_details: Vec<MessageDetail> = r[0]["list"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default()
+                .iter()
+                .map(detail_from_email)
+                .collect();
+            body_bytes += batch_details.iter().map(body_bytes_of).sum::<usize>();
+            details.extend(batch_details);
+            if body_bytes >= MAX_THREAD_BODY_BYTES {
+                break;
+            }
+        }
         thread_from_details(thread_id, details)
     }
 
@@ -1491,6 +1604,24 @@ fn snapshot_from_query(q: &Value) -> InboxSnapshot {
             .and_then(Value::as_str)
             .map(str::to_string),
     }
+}
+
+/// Materialized body bytes of one fetched message: the text and HTML
+/// bodies the thread fetch keeps in memory. The budget in `get_thread`
+/// counts these, since bodies dominate a thread response.
+fn body_bytes_of(d: &MessageDetail) -> usize {
+    d.text_body.as_ref().map(String::len).unwrap_or(0)
+        + d.html_body.as_ref().map(String::len).unwrap_or(0)
+}
+
+/// Whether one `Email/get` object is a draft: it lives in the Drafts
+/// mailbox or carries the `$draft` keyword. Pure, so the rule can be
+/// tested from fixtures without a mail server.
+fn is_draft_email(e: &Value, drafts: &str) -> bool {
+    e["keywords"]["$draft"] == true
+        || e["mailboxIds"]
+            .as_object()
+            .is_some_and(|m| m.contains_key(drafts))
 }
 
 /// Builds a `ThreadDetail` from fetched messages. Pure, so the sort and
@@ -1798,7 +1929,7 @@ pub fn extract_text_attachment(
     Err(MailError::Protocol("not_previewable".into()))
 }
 
-async fn check(resp: reqwest::Response) -> Result<Value, MailError> {
+pub(crate) async fn check(resp: reqwest::Response) -> Result<Value, MailError> {
     match resp.status().as_u16() {
         401 | 403 => Err(MailError::Auth),
         s if s >= 400 => Err(MailError::Unavailable(format!("HTTP {s}"))),
@@ -1897,6 +2028,11 @@ fn email_json(c: &Compose, mailbox: &str, uploaded: &[UploadedAttachment]) -> Va
     if !c.bcc.is_empty() {
         e["bcc"] = json!(addrs(&c.bcc));
     }
+    if let Some(html) = &c.html {
+        // JMAP builds multipart/alternative from textBody + htmlBody.
+        e["bodyValues"]["h"] = json!({"value": html});
+        e["htmlBody"] = json!([{"partId": "h", "type": "text/html"}]);
+    }
     if let Some(r) = &c.in_reply_to {
         e["inReplyTo"] = json!([r]);
     }
@@ -1920,6 +2056,12 @@ fn email_json(c: &Compose, mailbox: &str, uploaded: &[UploadedAttachment]) -> Va
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Mutex};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+        time::{timeout, Duration},
+    };
 
     #[test]
     fn email_json_shapes_a_plain_text_draft() {
@@ -1973,6 +2115,69 @@ mod tests {
         assert_eq!(atts[0]["disposition"], "attachment");
         assert_eq!(atts[1]["blobId"], "blob-2");
         assert_eq!(atts[1]["name"], "photo.png");
+    }
+
+    #[test]
+    fn email_json_emits_html_body_when_present() {
+        let c = Compose {
+            from: "a@x.id".into(),
+            to: vec!["b@x.id".into()],
+            subject: "Hi".into(),
+            text: "Body".into(),
+            html: Some("<p><b>Body</b></p>".into()),
+            ..Default::default()
+        };
+        let e = email_json(&c, "D", &[]);
+        assert_eq!(e["bodyValues"]["b"]["value"], "Body");
+        assert_eq!(e["bodyValues"]["h"]["value"], "<p><b>Body</b></p>");
+        assert_eq!(e["htmlBody"][0]["partId"], "h");
+        assert_eq!(e["htmlBody"][0]["type"], "text/html");
+        assert_eq!(e["textBody"][0]["partId"], "b");
+    }
+
+    #[test]
+    fn email_json_has_no_html_body_without_html() {
+        let c = Compose {
+            from: "a@x.id".into(),
+            to: vec!["b@x.id".into()],
+            subject: "Hi".into(),
+            text: "Body".into(),
+            ..Default::default()
+        };
+        let e = email_json(&c, "D", &[]);
+        assert!(e.get("htmlBody").is_none());
+        assert!(e["bodyValues"].get("h").is_none());
+    }
+
+    #[test]
+    fn relay_payloads_carry_html_when_present() {
+        let c = Compose {
+            from: "a@x.id".into(),
+            to: vec!["b@x.id".into()],
+            subject: "Hi".into(),
+            text: "Body".into(),
+            html: Some("<p>Body</p>".into()),
+            ..Default::default()
+        };
+        let r = resend_json(&c);
+        assert_eq!(r["text"], "Body");
+        assert_eq!(r["html"], "<p>Body</p>");
+        let b = brevo_json(&c);
+        assert_eq!(b["textContent"], "Body");
+        assert_eq!(b["htmlContent"], "<p>Body</p>");
+    }
+
+    #[test]
+    fn relay_payloads_have_no_html_without_it() {
+        let c = Compose {
+            from: "a@x.id".into(),
+            to: vec!["b@x.id".into()],
+            subject: "Hi".into(),
+            text: "Body".into(),
+            ..Default::default()
+        };
+        assert!(resend_json(&c).get("html").is_none());
+        assert!(brevo_json(&c).get("htmlContent").is_none());
     }
 
     #[test]
@@ -2244,6 +2449,22 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn is_draft_email_accepts_keyword_or_drafts_folder() {
+        // $draft keyword, in another folder.
+        let e = json!({"mailboxIds": {"f-inbox": true}, "keywords": {"$draft": true}});
+        assert!(is_draft_email(&e, "f-drafts"));
+        // In the Drafts mailbox, no keyword (e.g. moved there by hand).
+        let e = json!({"mailboxIds": {"f-drafts": true}, "keywords": {}});
+        assert!(is_draft_email(&e, "f-drafts"));
+        // A real message: neither in Drafts nor keyworded.
+        let e = json!({"mailboxIds": {"f-inbox": true}, "keywords": {"$seen": true}});
+        assert!(!is_draft_email(&e, "f-drafts"));
+        // Missing mailboxIds/keywords entirely: not a draft.
+        let e = json!({});
+        assert!(!is_draft_email(&e, "f-drafts"));
+    }
+
     fn snap(total: u64, newest: Option<&str>) -> InboxSnapshot {
         InboxSnapshot {
             total,
@@ -2295,6 +2516,337 @@ mod tests {
         // First message in an empty inbox.
         assert_eq!(new_mail_count(&snap(0, None), &snap(1, Some("a"))), 1);
     }
+
+    /// What a fake JMAP server answers. One fake serves one test, so the
+    /// behaviour is fixed up front instead of switched mid-test.
+    enum FakeMode {
+        /// Thread fetch: `Thread/get` reports these ids (oldest first);
+        /// `Email/get` answers every requested id with a `body_len`-byte
+        /// text body.
+        Thread { ids: Vec<String>, body_len: usize },
+        /// Draft check / save: `Mailbox/get` reports the five standard
+        /// folders; a one-id `Email/get` answers whether that id is a
+        /// draft (`None` = it does not exist); `Email/set` reports a
+        /// fresh draft id.
+        Draft { probe_draft: Option<bool> },
+    }
+
+    /// Minimal fake JMAP server, mirroring the `FakeJmap` in `apps/api`:
+    /// reads one request per connection (until Content-Length), records
+    /// every method call, and answers from its fixed `FakeMode`. The
+    /// accept loop gives up after 5s idle, so the task ends on its own.
+    struct FakeJmap {
+        base_url: String,
+        requests: Arc<Mutex<Vec<Value>>>,
+        _task: tokio::task::JoinHandle<()>,
+    }
+
+    async fn fake_jmap(mode: FakeMode) -> FakeJmap {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let task_requests = requests.clone();
+        let mode = Arc::new(mode);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok(Ok((mut stream, _))) =
+                    timeout(Duration::from_secs(5), listener.accept()).await
+                else {
+                    return;
+                };
+                // Read one request: headers, then exactly Content-Length bytes.
+                let mut bytes = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut header_end: Option<usize> = None;
+                let mut expected: Option<usize> = None;
+                let mut complete = false;
+                while !complete {
+                    let Ok(n) = stream.read(&mut chunk).await else {
+                        break;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    bytes.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(end);
+                            let headers = String::from_utf8_lossy(&bytes[..end]);
+                            let length = headers
+                                .lines()
+                                .find_map(|line| {
+                                    let (name, value) = line.split_once(':')?;
+                                    name.eq_ignore_ascii_case("content-length")
+                                        .then(|| value.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            expected = Some(end + 4 + length);
+                        }
+                    }
+                    if let Some(end) = expected {
+                        if bytes.len() >= end {
+                            complete = true;
+                        }
+                    }
+                }
+                let Some(end) = header_end else { continue };
+                let Some(total) = expected else { continue };
+                if bytes.len() < total {
+                    continue;
+                }
+                let body: Value =
+                    serde_json::from_slice(&bytes[end + 4..total]).unwrap_or(Value::Null);
+                task_requests.lock().unwrap().push(body.clone());
+                let payload = fake_response(&mode, &body);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    payload.len(),
+                    payload
+                );
+                if stream.write_all(response.as_bytes()).await.is_err() {
+                    continue;
+                }
+                let _ = stream.flush().await;
+            }
+        });
+        FakeJmap {
+            base_url,
+            requests,
+            _task: task,
+        }
+    }
+
+    /// One JMAP answer for one recorded request body.
+    fn fake_response(mode: &FakeMode, body: &Value) -> String {
+        let calls = body["methodCalls"].as_array().cloned().unwrap_or_default();
+        let mut responses = Vec::new();
+        for call in &calls {
+            let name = call[0].as_str().unwrap_or_default();
+            let args = &call[1];
+            let result = match name {
+                "Thread/get" => match mode {
+                    FakeMode::Thread { ids, .. } => json!({
+                        "accountId": "acct",
+                        "list": [{"id": "t1", "emailIds": ids}],
+                        "state": "s",
+                    }),
+                    FakeMode::Draft { .. } => {
+                        json!({"accountId": "acct", "list": [], "state": "s"})
+                    }
+                },
+                "Email/get" => {
+                    let wanted: Vec<&str> = args["ids"]
+                        .as_array()
+                        .map(|a| a.iter().filter_map(Value::as_str).collect())
+                        .unwrap_or_default();
+                    let list: Vec<Value> = match mode {
+                        FakeMode::Thread { body_len, .. } => wanted
+                            .iter()
+                            .map(|id| thread_message(id, *body_len))
+                            .collect(),
+                        FakeMode::Draft { probe_draft } => match probe_draft {
+                            None => vec![],
+                            Some(true) => vec![json!({
+                                "id": "old-draft",
+                                "mailboxIds": {"f-drafts": true},
+                                "keywords": {"$draft": true},
+                            })],
+                            Some(false) => vec![json!({
+                                "id": "old-draft",
+                                "mailboxIds": {"f-inbox": true},
+                                "keywords": {"$seen": true},
+                            })],
+                        },
+                    };
+                    json!({"accountId": "acct", "list": list, "state": "s"})
+                }
+                "Mailbox/get" => json!({
+                    "accountId": "acct",
+                    "list": [
+                        {"id": "f-inbox", "name": "Inbox", "role": "inbox", "totalEmails": 0, "unreadEmails": 0},
+                        {"id": "f-sent", "name": "Sent", "role": "sent", "totalEmails": 0, "unreadEmails": 0},
+                        {"id": "f-drafts", "name": "Drafts", "role": "drafts", "totalEmails": 0, "unreadEmails": 0},
+                        {"id": "f-archive", "name": "Archive", "role": "archive", "totalEmails": 0, "unreadEmails": 0},
+                        {"id": "f-trash", "name": "Trash", "role": "trash", "totalEmails": 0, "unreadEmails": 0},
+                    ],
+                    "state": "s",
+                }),
+                "Email/set" => json!({
+                    "accountId": "acct",
+                    "created": {"n": {"id": "new-draft"}},
+                    "destroyed": ["old-draft"],
+                    "state": "s",
+                }),
+                _ => json!({"accountId": "acct", "list": [], "state": "s"}),
+            };
+            responses.push(json!([name, result, "c"]));
+        }
+        serde_json::to_string(&json!({"methodResponses": responses})).unwrap()
+    }
+
+    /// One thread message as the fake server returns it: a `body_len`-byte
+    /// text body, `receivedAt` ordered by the numeric suffix of its id
+    /// (so `m0` is the oldest, `m249` the newest).
+    fn thread_message(id: &str, body_len: usize) -> Value {
+        let n: usize = id
+            .strip_prefix('m')
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0);
+        json!({
+            "id": id,
+            "threadId": "t1",
+            "subject": format!("Re: {id}"),
+            "preview": "hi",
+            "receivedAt": format!("2026-11-14T00:{:02}:{:02}Z", n / 60, n % 60),
+            "from": [{"email": "a@x.id"}],
+            "to": [{"email": "b@x.id"}],
+            "keywords": {},
+            "size": body_len,
+            "hasAttachment": false,
+            "textBody": [{"partId": "p", "type": "text/plain"}],
+            "bodyValues": {"p": {"value": "x".repeat(body_len)}},
+        })
+    }
+
+    /// The `args` of every recorded call with this JMAP method name, in order.
+    fn recorded_calls(fake: &FakeJmap, name: &str) -> Vec<Value> {
+        fake.requests
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|b| b["methodCalls"].as_array().cloned().unwrap_or_default())
+            .filter(|c| c[0].as_str() == Some(name))
+            .map(|c| c[1].clone())
+            .collect()
+    }
+
+    fn test_compose() -> Compose {
+        Compose {
+            from: "a@x.id".into(),
+            to: vec!["b@x.id".into()],
+            subject: "Hi".into(),
+            text: "Body".into(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn get_thread_fetches_a_huge_thread_in_small_batches() {
+        let ids: Vec<String> = (0..250).map(|i| format!("m{i}")).collect();
+        let fake = fake_jmap(FakeMode::Thread { ids, body_len: 2 }).await;
+        let client = JmapClient::new(fake.base_url.clone());
+        let thread = client
+            .get_thread("u", "p", "acct", "t1")
+            .await
+            .expect("thread loads");
+        // A 250-message thread is capped to its newest 200, oldest first.
+        assert_eq!(thread.messages.len(), MAX_THREAD_MESSAGES);
+        assert_eq!(thread.messages[0].summary.id, "m50");
+        assert_eq!(thread.messages[199].summary.id, "m249");
+        // And it never arrived as one giant fetch: ten calls of 20,
+        // newest slice first.
+        let gets = recorded_calls(&fake, "Email/get");
+        assert_eq!(gets.len(), MAX_THREAD_MESSAGES / MAX_THREAD_FETCH_BATCH);
+        assert!(gets.iter().all(|a| a["ids"]
+            .as_array()
+            .is_some_and(|ids| ids.len() == MAX_THREAD_FETCH_BATCH)));
+        assert_eq!(gets[0]["ids"][0].as_str(), Some("m230"));
+        assert_eq!(gets[0]["ids"][19].as_str(), Some("m249"));
+    }
+
+    #[tokio::test]
+    async fn get_thread_stops_once_the_body_budget_is_reached() {
+        let ids: Vec<String> = (0..250).map(|i| format!("m{i}")).collect();
+        // Twenty 600 KB bodies already pass the 10 MB budget, so the
+        // newest batch is all the thread returns; the older messages
+        // are never fetched.
+        let fake = fake_jmap(FakeMode::Thread {
+            ids,
+            body_len: 600_000,
+        })
+        .await;
+        let client = JmapClient::new(fake.base_url.clone());
+        let thread = client
+            .get_thread("u", "p", "acct", "t1")
+            .await
+            .expect("thread loads");
+        assert_eq!(thread.messages.len(), MAX_THREAD_FETCH_BATCH);
+        assert_eq!(thread.messages[0].summary.id, "m230");
+        assert_eq!(recorded_calls(&fake, "Email/get").len(), 1);
+        let kept: usize = thread
+            .messages
+            .iter()
+            .map(|d| d.text_body.as_ref().map_or(0, |s| s.len()))
+            .sum();
+        assert!(kept >= MAX_THREAD_BODY_BYTES);
+    }
+
+    #[tokio::test]
+    async fn is_replaceable_draft_refuses_a_real_message() {
+        let fake = fake_jmap(FakeMode::Draft {
+            probe_draft: Some(false),
+        })
+        .await;
+        let client = JmapClient::new(fake.base_url.clone());
+        let err = client
+            .is_replaceable_draft("u", "p", "acct", "f-drafts", "old-draft")
+            .await;
+        assert!(matches!(err, Err(MailError::NotDraft)));
+    }
+
+    #[tokio::test]
+    async fn is_replaceable_draft_accepts_a_draft_and_tolerates_a_missing_one() {
+        let fake = fake_jmap(FakeMode::Draft {
+            probe_draft: Some(true),
+        })
+        .await;
+        let client = JmapClient::new(fake.base_url.clone());
+        assert!(client
+            .is_replaceable_draft("u", "p", "acct", "f-drafts", "old-draft")
+            .await
+            .unwrap());
+        let gone = fake_jmap(FakeMode::Draft { probe_draft: None }).await;
+        let client = JmapClient::new(gone.base_url.clone());
+        assert!(!client
+            .is_replaceable_draft("u", "p", "acct", "f-drafts", "old-draft")
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn save_draft_never_destroys_a_real_message() {
+        let fake = fake_jmap(FakeMode::Draft {
+            probe_draft: Some(false),
+        })
+        .await;
+        let client = JmapClient::new(fake.base_url.clone());
+        let err = client
+            .save_draft("u", "p", "acct", &test_compose(), Some("old-draft"))
+            .await;
+        assert!(matches!(err, Err(MailError::NotDraft)));
+        // The guard ran (one probe) and no Email/set ever happened, so
+        // the original is still there: an autosave can no longer destroy it.
+        assert_eq!(recorded_calls(&fake, "Email/get").len(), 1);
+        assert_eq!(recorded_calls(&fake, "Email/set").len(), 0);
+    }
+
+    #[tokio::test]
+    async fn save_draft_replaces_a_real_draft() {
+        let fake = fake_jmap(FakeMode::Draft {
+            probe_draft: Some(true),
+        })
+        .await;
+        let client = JmapClient::new(fake.base_url.clone());
+        let id = client
+            .save_draft("u", "p", "acct", &test_compose(), Some("old-draft"))
+            .await
+            .expect("draft saves");
+        assert_eq!(id, "new-draft");
+        let sets = recorded_calls(&fake, "Email/set");
+        assert_eq!(sets.len(), 1);
+        assert_eq!(sets[0]["destroy"], json!(["old-draft"]));
+    }
 }
 
 /// Outbound relay over Resend's HTTP API, used for recipients outside our own domains
@@ -2337,11 +2889,9 @@ impl ResendClient {
         let v: Value = resp.json().await.unwrap_or(Value::Null);
         match status {
             200..=299 => Ok(v["id"].as_str().unwrap_or_default().to_string()),
-            401 | 403 => Err(MailError::Unavailable(format!(
-                "relay auth failed: {}",
-                v["message"]
-            ))),
-            429 | 500.. => Err(MailError::Unavailable(format!(
+            // A definitive HTTP refusal: another relay may succeed, so
+            // this maps to `RelayFailed`, not `Unavailable`.
+            401 | 403 | 429 | 500.. => Err(MailError::RelayFailed(format!(
                 "relay HTTP {status}: {}",
                 v["message"]
             ))),
@@ -2357,6 +2907,9 @@ impl ResendClient {
 
 fn resend_json(c: &Compose) -> Value {
     let mut v = json!({"from": c.from, "to": c.to, "subject": c.subject, "text": c.text});
+    if let Some(html) = &c.html {
+        v["html"] = json!(html);
+    }
     if !c.cc.is_empty() {
         v["cc"] = json!(c.cc);
     }
@@ -2393,6 +2946,214 @@ fn resend_json(c: &Compose) -> Value {
         v["headers"] = Value::Object(headers);
     }
     v
+}
+
+/// Outbound relay over Brevo's HTTP API (`POST /v3/smtp/email`), the
+/// second provider in the failover chain. Same `send` shape as
+/// `ResendClient`. Brevo's API differs in three places, all verified
+/// against the Brevo API reference
+/// (developers.brevo.com/reference/send-transac-email): auth is an
+/// `api-key` header (not Bearer), a single send answers 201 with
+/// `{"messageId": "..."}`, and the body takes `sender`/`to`/
+/// `subject`/`textContent` plus optional `cc`, `bcc`, `attachment`
+/// (`{content, name}` base64) and `headers`.
+#[derive(Clone)]
+pub struct BrevoClient {
+    api_key: String,
+    endpoint: String,
+    http: reqwest::Client,
+}
+
+impl BrevoClient {
+    pub fn new(api_key: String) -> Self {
+        Self::with_endpoint(api_key, "https://api.brevo.com/v3/smtp/email".to_string())
+    }
+
+    /// Creates a client for a configured non-production relay endpoint.
+    pub fn with_endpoint(api_key: String, endpoint: String) -> Self {
+        let http = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(20))
+            .build()
+            .expect("reqwest client");
+        Self {
+            api_key,
+            endpoint,
+            http,
+        }
+    }
+
+    pub async fn send(&self, c: &Compose) -> Result<String, MailError> {
+        let resp = self
+            .http
+            .post(&self.endpoint)
+            .header("api-key", &self.api_key)
+            .json(&brevo_json(c))
+            .send()
+            .await
+            .map_err(|e| MailError::Unavailable(e.to_string()))?;
+        let status = resp.status().as_u16();
+        let v: Value = resp.json().await.unwrap_or(Value::Null);
+        match status {
+            200..=299 => Ok(v["messageId"].as_str().unwrap_or_default().to_string()),
+            // 402 is Brevo's "credits exhausted": a definitive refusal,
+            // so it fails over like 401/403/429/5xx.
+            401 | 402 | 403 | 429 | 500.. => Err(MailError::RelayFailed(format!(
+                "relay HTTP {status}: {}",
+                v["message"]
+            ))),
+            _ => Err(MailError::Rejected(
+                v["message"]
+                    .as_str()
+                    .unwrap_or("relay refused the message")
+                    .to_string(),
+            )),
+        }
+    }
+}
+
+fn brevo_json(c: &Compose) -> Value {
+    // Brevo takes recipient objects, not bare strings, and `sender`
+    // as an object; the body is plain text (`textContent`) plus HTML
+    // (`htmlContent`) when the message was composed in rich-text mode.
+    // Standard headers (In-Reply-To, References) are left out: Brevo's
+    // API accepts custom headers only, so threading headers would not
+    // survive the relay.
+    let mut v = json!({
+        "sender": {"email": c.from},
+        "to": c.to.iter().map(|t| json!({"email": t})).collect::<Vec<_>>(),
+        "subject": c.subject,
+        "textContent": c.text,
+    });
+    if let Some(html) = &c.html {
+        v["htmlContent"] = json!(html);
+    }
+    if !c.cc.is_empty() {
+        v["cc"] = json!(c.cc.iter().map(|t| json!({"email": t})).collect::<Vec<_>>());
+    }
+    if !c.bcc.is_empty() {
+        v["bcc"] = json!(c
+            .bcc
+            .iter()
+            .map(|t| json!({"email": t}))
+            .collect::<Vec<_>>());
+    }
+    if !c.attachments.is_empty() {
+        // Brevo's format: base64 content + name per attachment.
+        v["attachment"] = json!(c
+            .attachments
+            .iter()
+            .map(|a| json!({
+                "content": BASE64.encode(&a.bytes),
+                "name": a.name,
+            }))
+            .collect::<Vec<_>>());
+    }
+    v
+}
+
+/// One outbound relay provider. The name is the value stored in the
+/// `provider` column of `integration_email_requests`.
+#[derive(Clone)]
+pub enum Relay {
+    Resend(ResendClient),
+    Brevo(BrevoClient),
+}
+
+impl Relay {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Relay::Resend(_) => "resend",
+            Relay::Brevo(_) => "brevo",
+        }
+    }
+
+    pub async fn send(&self, c: &Compose) -> Result<String, MailError> {
+        match self {
+            Relay::Resend(client) => client.send(c).await,
+            Relay::Brevo(client) => client.send(c).await,
+        }
+    }
+}
+
+/// Receipt for a delivered message: which relay sent it, and the id
+/// that relay assigned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayReceipt {
+    pub provider: &'static str,
+    pub message_id: String,
+}
+
+/// Ordered outbound relays with failover: tries each provider in
+/// order and returns the first success. Fails over ONLY on a
+/// definitive HTTP refusal (`MailError::RelayFailed`): a transport
+/// error (`Unavailable`) leaves the outcome unknown, so retrying
+/// elsewhere could double-send, and a permanent refusal
+/// (`Rejected`) would fail on every provider.
+#[derive(Clone)]
+pub struct RelayChain {
+    providers: Vec<Relay>,
+}
+
+impl RelayChain {
+    pub fn new(providers: Vec<Relay>) -> Self {
+        Self { providers }
+    }
+
+    /// Provider names in try order, for the admin summary.
+    pub fn provider_names(&self) -> Vec<&'static str> {
+        self.providers.iter().map(|p| p.name()).collect()
+    }
+
+    /// The provider that produced a chain error, read from the
+    /// "{provider}: " prefix the chain folds into every error it
+    /// returns. `None` when the error did not come from this chain.
+    pub fn provider_of_error(&self, err: &MailError) -> Option<&'static str> {
+        let inner = match err {
+            MailError::Rejected(s) | MailError::Unavailable(s) | MailError::RelayFailed(s) => s,
+            _ => return None,
+        };
+        self.providers.iter().find_map(|p| {
+            inner
+                .strip_prefix(&format!("{}: ", p.name()))
+                .map(|_| p.name())
+        })
+    }
+
+    pub async fn send(&self, c: &Compose) -> Result<RelayReceipt, MailError> {
+        let mut last_err: Option<MailError> = None;
+        for provider in &self.providers {
+            match provider.send(c).await {
+                Ok(message_id) => {
+                    return Ok(RelayReceipt {
+                        provider: provider.name(),
+                        message_id,
+                    });
+                }
+                Err(err @ MailError::RelayFailed(_)) => {
+                    last_err = Some(wrap_with_provider(provider, err));
+                }
+                Err(err) => {
+                    // Transport error or permanent refusal: the outcome
+                    // is unknown or would fail everywhere, so stop here.
+                    return Err(wrap_with_provider(provider, err));
+                }
+            }
+        }
+        Err(last_err.expect("a relay chain always tries at least one provider"))
+    }
+}
+
+/// Fold the provider name into an error's message, so the reason
+/// stored for a failed send names the relay that produced it and
+/// `provider_of_error` can read it back.
+fn wrap_with_provider(provider: &Relay, err: MailError) -> MailError {
+    let name = provider.name();
+    match err {
+        MailError::Rejected(detail) => MailError::Rejected(format!("{name}: {detail}")),
+        MailError::Unavailable(detail) => MailError::Unavailable(format!("{name}: {detail}")),
+        MailError::RelayFailed(detail) => MailError::RelayFailed(format!("{name}: {detail}")),
+        other => other,
+    }
 }
 
 #[cfg(test)]
@@ -2440,6 +3201,63 @@ mod resend_tests {
         assert_eq!(atts.len(), 1);
         assert_eq!(atts[0]["filename"], "hello.txt");
         // Resend wants base64 content; it must decode back to the raw bytes.
+        let decoded = BASE64
+            .decode(atts[0]["content"].as_str().expect("base64 string"))
+            .expect("valid base64");
+        assert_eq!(decoded, b"hello");
+    }
+}
+
+#[cfg(test)]
+mod brevo_tests {
+    use super::*;
+
+    #[test]
+    fn brevo_payload() {
+        let c = Compose {
+            from: "a@x.id".into(),
+            to: vec!["b@gmail.com".into()],
+            cc: vec!["d@y.id".into()],
+            bcc: vec!["c@y.id".into()],
+            subject: "Re: hi".into(),
+            text: "t".into(),
+            in_reply_to: Some("m1@x".into()),
+            references: vec!["m0@x".into(), "m1@x".into()],
+            ..Default::default()
+        };
+        let v = brevo_json(&c);
+        // Brevo takes recipient objects, not bare strings.
+        assert_eq!(v["sender"]["email"], "a@x.id");
+        assert_eq!(v["to"][0]["email"], "b@gmail.com");
+        assert_eq!(v["cc"][0]["email"], "d@y.id");
+        assert_eq!(v["bcc"][0]["email"], "c@y.id");
+        assert_eq!(v["subject"], "Re: hi");
+        assert_eq!(v["textContent"], "t");
+        // Standard threading headers are not sent: Brevo's API
+        // accepts custom headers only.
+        assert!(v.get("headers").is_none());
+        assert!(v.get("attachment").is_none());
+    }
+
+    #[test]
+    fn brevo_payload_with_attachments() {
+        let c = Compose {
+            from: "a@x.id".into(),
+            to: vec!["b@gmail.com".into()],
+            subject: "files".into(),
+            text: "t".into(),
+            attachments: vec![ComposeAttachment {
+                name: "hello.txt".into(),
+                content_type: "text/plain".into(),
+                bytes: b"hello".to_vec(),
+            }],
+            ..Default::default()
+        };
+        let v = brevo_json(&c);
+        let atts = v["attachment"].as_array().expect("attachment array");
+        assert_eq!(atts.len(), 1);
+        assert_eq!(atts[0]["name"], "hello.txt");
+        // Brevo wants base64 content; it must decode back to the raw bytes.
         let decoded = BASE64
             .decode(atts[0]["content"].as_str().expect("base64 string"))
             .expect("valid base64");

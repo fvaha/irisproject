@@ -5,6 +5,9 @@
   "scripts": {
     "dev": "vite",
     "build": "vite build",
+    "postbuild": "node scripts/check-csp.mjs",
+    "prebuild": "node scripts/build-docs.mjs",
+    "pretypecheck": "node scripts/build-docs.mjs",
     "preview": "vite preview",
     "typecheck": "tsc --noEmit"
   },

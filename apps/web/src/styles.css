@@ -161,11 +161,16 @@ button:disabled { cursor: not-allowed; }
 /* ---------- App shell ---------- */
 /* Pinned to the visible viewport so the page itself never scrolls (mobile address bar can't push the top bar away). */
 .app-shell { position: fixed; inset: 0; display: grid; grid-template-rows: auto minmax(0, 1fr); background: var(--iris-bg) var(--iris-texture-paper); }
-.app-main { min-height: 0; display: flex; }
+/* Grid items default to min-width: auto, so without this the app column
+ * grows to the widest unbreakable content (message previews are nowrap)
+ * and the right side of the app slides off-screen on phones. */
+.app-main { min-height: 0; min-width: 0; display: flex; }
 .app-main > .mail-layout { flex: 1; }
 
 /* Boot loader (index.html) */
 .boot { min-height: 100vh; display: grid; place-items: center; align-content: center; gap: var(--iris-space-4); font-family: var(--iris-font-mono); font-size: var(--iris-text-label); letter-spacing: var(--iris-tracking-label); text-transform: uppercase; color: var(--iris-graphite); }
+/* No-JavaScript note in index.html (a class, not an inline style, so the CSP holds). */
+.noscript-note { padding: 24px; font-family: sans-serif; }
 .boot-mark { font-family: var(--iris-font-display); font-weight: 900; font-size: var(--iris-text-h2); letter-spacing: var(--iris-tracking-display); color: var(--iris-ink); text-transform: none; }
 .boot-bar { width: 120px; height: 2px; background: var(--iris-rule); overflow: hidden; position: relative; }
 .boot-bar::after { content: ""; position: absolute; inset: 0; width: 40%; background: var(--iris-vermilion); animation: iris-slide 1s var(--iris-ease) infinite; }
@@ -194,10 +199,32 @@ button:disabled { cursor: not-allowed; }
 .topbar-right { display: flex; align-items: center; justify-content: flex-end; gap: var(--iris-space-2); min-width: 0; }
 .synced { font-family: var(--iris-font-mono); font-size: var(--iris-text-label); letter-spacing: var(--iris-tracking-label); text-transform: uppercase; color: var(--iris-graphite); white-space: nowrap; }
 .account-chip { display: inline-flex; align-items: center; gap: var(--iris-space-2); min-width: 0; max-width: 260px; padding: 0 var(--iris-space-3); height: 32px; border-radius: var(--iris-radius-1); background: var(--iris-cream-sunk); font-size: var(--iris-text-sm); color: var(--iris-text-secondary); }
+button.account-chip { cursor: pointer; border: 0; font: inherit; text-align: left; }
+button.account-chip:hover { background: var(--iris-cream-raised); color: var(--iris-text); }
 .account-email { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
+/* Mailbox switcher dialog */
+.mailbox-dialog { max-width: 480px; }
+.mailbox-list { display: flex; flex-direction: column; gap: var(--iris-space-2); margin-top: var(--iris-space-4); }
+.mailbox-list:empty { display: none; }
+.mailbox-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--iris-space-2); padding: var(--iris-space-2) var(--iris-space-3); border: var(--iris-rule-hair); border-radius: var(--iris-radius-1); }
+.mailbox-email { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mailbox-tag { font-family: var(--iris-font-mono); font-size: var(--iris-text-label); letter-spacing: var(--iris-tracking-label); text-transform: uppercase; color: var(--iris-graphite); }
+.mailbox-unlock { flex-basis: 100%; display: flex; flex-wrap: wrap; align-items: center; gap: var(--iris-space-2); }
+.mailbox-unlock input { flex: 1; min-width: 160px; }
+.mailbox-unlock .field-error { flex-basis: 100%; }
+.mailbox-add { margin-top: var(--iris-space-4); }
+.mailbox-add .field { gap: var(--iris-space-2); }
+.mailbox-dialog input[type="email"], .mailbox-dialog input[type="password"] {
+  height: 42px; padding: 0 var(--iris-space-3);
+  border: 1.5px solid var(--iris-stone); border-radius: var(--iris-radius-1);
+  background: var(--iris-cream-raised); color: var(--iris-text); font-size: 1rem;
+}
+.mailbox-dialog input:focus { outline: none; border-color: var(--iris-ink); box-shadow: 0 0 0 3px rgb(22 19 15 / 0.12); }
+.mailbox-dialog input[aria-invalid="true"] { border-color: var(--iris-danger); }
+
 /* ---------- Mail layout ---------- */
-.mail-layout { min-height: 0; display: grid; grid-template-columns: var(--iris-sidebar-width) var(--iris-list-width) minmax(0, 1fr); }
+.mail-layout { min-height: 0; min-width: 0; display: grid; grid-template-columns: var(--iris-sidebar-width) var(--iris-list-width) minmax(0, 1fr); }
 .mail-layout.has-rail { grid-template-columns: var(--iris-sidebar-width) var(--iris-list-width) minmax(0, 1fr) 260px; }
 .sidebar { display: flex; flex-direction: column; gap: var(--iris-space-1); padding: var(--iris-space-4) var(--iris-space-3); border-right: var(--iris-rule-ink); overflow-y: auto; }
 .nav-section { font-family: var(--iris-font-mono); font-size: var(--iris-text-label); letter-spacing: var(--iris-tracking-label); text-transform: uppercase; color: var(--iris-graphite); padding: var(--iris-space-4) var(--iris-space-3) var(--iris-space-2); }
@@ -319,7 +346,7 @@ button:disabled { cursor: not-allowed; }
 .route-node-rd { width: 12px; height: 12px; border-radius: 50%; background: var(--iris-cream); }
 .mascot-wrap { position: absolute; left: 50%; bottom: 0; transform: translateX(-50%); width: 150px; height: 170px; }
 .mascot-wrap svg { width: 100%; height: 100%; display: block; }
-.mascot-wrap .pupil { transition: transform var(--iris-dur-slow) var(--iris-ease); }
+.mascot-wrap .pupil { transform-box: fill-box; transform-origin: center; transition: transform var(--iris-dur-slow) var(--iris-ease); }
 .login-footer { font-family: var(--iris-font-mono); font-size: var(--iris-text-label); letter-spacing: var(--iris-tracking-label); text-transform: uppercase; opacity: 0.85; display: flex; justify-content: space-between; gap: var(--iris-space-4); }
 .login-right { background: var(--iris-cream); padding: var(--iris-space-8) var(--iris-space-10); display: flex; flex-direction: column; justify-content: space-between; gap: var(--iris-space-8); }
 .login-panel { margin: auto 0; width: 100%; max-width: 380px; display: flex; flex-direction: column; gap: var(--iris-space-6); }
@@ -438,9 +465,12 @@ div.form-error:not(:empty) { background: var(--iris-vermilion-wash); padding: va
 .legal { width: 100%; max-width: 720px; margin: 0 auto; padding: var(--iris-space-12) var(--iris-space-6) var(--iris-space-16); flex: 1; }
 .legal h1 { font-family: var(--iris-font-display); font-weight: 900; font-size: var(--iris-text-h1); line-height: 1; letter-spacing: var(--iris-tracking-display); margin: var(--iris-space-2) 0 var(--iris-space-4); }
 .legal h2 { font-family: var(--iris-font-display); font-weight: 800; font-size: var(--iris-text-h4); letter-spacing: var(--iris-tracking-display); margin: var(--iris-space-10) 0 var(--iris-space-3); scroll-margin-top: var(--iris-space-6); }
+.legal h3 { font-family: var(--iris-font-display); font-weight: 800; font-size: var(--iris-text-read); letter-spacing: var(--iris-tracking-display); margin: var(--iris-space-8) 0 var(--iris-space-2); scroll-margin-top: var(--iris-space-6); }
+.legal pre { white-space: pre; overflow-x: auto; font-family: var(--iris-font-mono); font-size: var(--iris-text-sm); line-height: 1.5; background: #fff; border: var(--iris-rule-hair); padding: var(--iris-space-3); margin: var(--iris-space-3) 0; }
+.legal pre code { font-size: 1em; }
 .legal p, .legal li { font-size: var(--iris-text-read); line-height: var(--iris-leading-read); color: var(--iris-text); }
 .legal p + p { margin-top: var(--iris-space-3); }
-.legal ul { padding-left: 1.25em; margin: var(--iris-space-3) 0; }
+.legal ul, .legal ol { padding-left: 1.25em; margin: var(--iris-space-3) 0; }
 .legal a { color: var(--iris-vermilion); }
 .legal table { width: 100%; border-collapse: collapse; margin: var(--iris-space-4) 0; font-size: var(--iris-text-sm); }
 .legal th, .legal td { text-align: left; padding: var(--iris-space-2) var(--iris-space-3) var(--iris-space-2) 0; border-bottom: var(--iris-rule-hair); vertical-align: top; }
@@ -470,11 +500,16 @@ div.form-error:not(:empty) { background: var(--iris-vermilion-wash); padding: va
   .nav-item { width: 48px; height: 48px; padding: 0; justify-content: center; }
   .nav-label, .nav-section, .sidebar-footer { display: none; }
   .nav-count { position: absolute; top: 4px; right: 4px; margin: 0; }
-  .topbar .brand-sub, .synced, .account-chip { display: none; }
+  .topbar .brand-sub, .synced { display: none; }
   .brand-mark { font-size: var(--iris-text-h4); }
   .reader { padding: var(--iris-space-6); }
   .reader-subject { font-size: var(--iris-text-h3); }
 }
+
+/* Bottom nav for pages without the mail sidebar: phones only.
+ * (Base rule must sit BEFORE the phone media query below, or its
+ * display:none would override the query's display:flex.) */
+.mobile-nav { display: none; }
 
 /* ---------- Responsive: phone ---------- */
 @media (max-width: 767px) {
@@ -498,6 +533,19 @@ div.form-error:not(:empty) { background: var(--iris-vermilion-wash); padding: va
   .topbar-search { order: 3; flex: 1 0 100%; height: 40px; }
   .topbar .btn .btn-label { display: none; }
 
+  /* Account chip: icon-only on phones so the Mailboxes dialog stays
+   *  reachable (it is the only entry point to multi-mailbox). */
+  .account-chip { padding: 0 var(--iris-space-2); }
+  .account-chip .account-email { display: none; }
+
+  /* Bottom nav for pages without the mail sidebar (Organize, DMARC,
+   *  Admin): same destinations as the mailbox bottom bar. */
+  .mobile-nav { display: flex; position: fixed; left: 0; right: 0; bottom: 0; z-index: 40; background: var(--iris-surface); border-top: var(--iris-rule-ink); padding-bottom: env(safe-area-inset-bottom); }
+  .mobile-nav .nav-item { flex: 1; width: auto; max-width: 180px; height: 56px; flex-direction: column; gap: 2px; justify-content: center; }
+  .mobile-nav .nav-item[aria-current="page"]::before { left: 0; right: 0; top: 0; bottom: auto; width: auto; height: 3px; }
+  .mobile-nav .nav-label { display: inline; font-size: var(--iris-text-xs); }
+  .organize-inner, .admin-inner { padding-bottom: calc(var(--iris-space-10) + 72px); }
+
   /* One pane at a time, bottom tab bar */
   .mail-layout, .mail-layout.has-rail { display: flex; flex-direction: column; }
   .sidebar { order: 9; flex-direction: row; justify-content: space-around; padding: 0 var(--iris-space-2) env(safe-area-inset-bottom); border-right: 0; border-top: var(--iris-rule-ink); background: var(--iris-surface); overflow: visible; }
@@ -509,8 +557,7 @@ div.form-error:not(:empty) { background: var(--iris-vermilion-wash); padding: va
   .reader { flex: 1; padding: var(--iris-space-4); }
   .reader-back { display: inline-flex; height: 44px; }
   .mail-layout[data-view="list"] .reader,
-  .mail-layout[data-view="reader"] .list-pane,
-  .mail-layout[data-view="reader"] .sidebar { display: none; }
+  .mail-layout[data-view="reader"] .list-pane { display: none; }
   .reader-subject { font-size: var(--iris-text-h4); }
   .mail-frame { min-height: 70vh; }
   .pane-head { min-height: 56px; }
@@ -540,7 +587,7 @@ div.form-error:not(:empty) { background: var(--iris-vermilion-wash); padding: va
 
 /* ---------- Folders, compose, actions ---------- */
 .compose-btn { width: 100%; height: 44px; margin-bottom: var(--iris-space-2); font-size: var(--iris-text-base); }
-.nav-mail, .folder-tabs, .fab { display: none; }
+.nav-mail, .nav-organize, .folder-tabs, .fab { display: none; }
 .draft-tag { flex: none; font-family: var(--iris-font-mono); font-size: var(--iris-text-label); letter-spacing: var(--iris-tracking-label); text-transform: uppercase; color: var(--iris-vermilion); font-weight: 600; }
 .msg-clip { color: var(--iris-graphite); }
 .btn-danger { background: var(--iris-danger); color: var(--iris-cream); border-color: var(--iris-danger); }
@@ -586,6 +633,7 @@ dialog.confirm h2 { font-family: var(--iris-font-display); font-weight: 800; fon
 .composer-head .btn-ghost:hover { background: var(--iris-ink-raised); color: var(--iris-cream); }
 .compose-status { font-family: var(--iris-font-mono); font-size: var(--iris-text-label); letter-spacing: var(--iris-tracking-label); text-transform: uppercase; color: #C9C9C0; }
 .composer-fields { display: flex; flex-direction: column; padding: 0 var(--iris-space-4); }
+.compose-from { margin: var(--iris-space-3) 0 0; font-size: var(--iris-text-sm); color: var(--iris-text-secondary); }
 .compose-row { display: flex; align-items: center; gap: var(--iris-space-3); border-bottom: var(--iris-rule-hair); min-height: 44px; position: relative; }
 .compose-row[hidden] { display: none; }
 .compose-row label { flex: none; width: 56px; font-family: var(--iris-font-mono); font-size: var(--iris-text-label); letter-spacing: var(--iris-tracking-label); text-transform: uppercase; color: var(--iris-graphite); }
@@ -601,6 +649,28 @@ dialog.confirm h2 { font-family: var(--iris-font-display); font-weight: 800; fon
 .compose-attach-list:empty { display: none; }
 .compose-attach-list .attach-row { border-top: 0; padding: var(--iris-space-1) 0; }
 .compose-body { flex: 1; min-height: 120px; resize: none; border: 0; outline: none; padding: var(--iris-space-4); font-family: var(--iris-font-ui); font-size: var(--iris-text-read); line-height: var(--iris-leading-read); color: var(--iris-text); background: none; }
+.compose-body[hidden] { display: none; }
+/* Plain / Rich switch above the body, and the rich-text editor. The
+ * contenteditable area mirrors the textarea's type so switching modes
+ * never reflows the panel. */
+.compose-mode { display: flex; gap: var(--iris-space-1); padding: var(--iris-space-2) var(--iris-space-4) 0; }
+.compose-mode .btn-sm[aria-pressed="true"] { background: var(--iris-ink); color: var(--iris-cream); }
+.rich-wrap { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.rich-wrap[hidden] { display: none; }
+.rich-toolbar { display: flex; flex-wrap: wrap; gap: var(--iris-space-1); padding: var(--iris-space-2) var(--iris-space-4); border-top: var(--iris-rule-hair); }
+.rich-tool { font-weight: 600; }
+.compose-rich { flex: 1; min-height: 120px; overflow-y: auto; outline: none; padding: var(--iris-space-4); font-family: var(--iris-font-ui); font-size: var(--iris-text-read); line-height: var(--iris-leading-read); color: var(--iris-text); }
+.compose-rich:empty::before { content: 'Write your message…'; color: var(--iris-stone); }
+.compose-rich hr { border: 0; border-top: var(--iris-rule-hair); margin: var(--iris-space-2) 0; }
+.compose-rich a { color: var(--iris-vermilion); }
+/* Signature editor on the Organize page. */
+.sig-editor { display: flex; flex-direction: column; }
+.sig-editor .compose-mode { padding: 0 0 var(--iris-space-2); }
+.sig-editor .rich-toolbar { padding: var(--iris-space-2) 0; border-top: 0; }
+.sig-editor .compose-rich { min-height: 96px; padding: var(--iris-space-2) var(--iris-space-3); border: var(--iris-rule-hair); border-radius: var(--iris-radius-1); }
+.sig-text { width: 100%; min-height: 96px; resize: vertical; padding: var(--iris-space-2) var(--iris-space-3); border: var(--iris-rule-hair); border-radius: var(--iris-radius-1); background: none; outline: none; font-family: var(--iris-font-ui); font-size: var(--iris-text-base); line-height: var(--iris-leading-read); color: var(--iris-text); }
+.sig-text[hidden] { display: none; }
+.sig-text:focus, .sig-editor .compose-rich:focus { border-color: var(--iris-ink); }
 .composer > .form-error { margin: 0 var(--iris-space-4) var(--iris-space-2); }
 /* Contact autocomplete under a recipient field. Anchored to the row so it
  * lines up with the input, past the 56px label. */
@@ -622,6 +692,18 @@ dialog.confirm h2 { font-family: var(--iris-font-display); font-weight: 800; fon
 @media (max-width: 767px) {
   .compose-btn, .sidebar .nav-folder { display: none; }
   .nav-mail { display: flex; }
+  .nav-organize { display: flex; }
+  /* Phone bottom bar order matches mobileNav: Mail, Temp, Organize, DMARC, Admin. */
+  .sidebar .nav-mail { order: 1; }
+  .sidebar .nav-temp { order: 2; }
+  .sidebar .nav-organize { order: 3; }
+  .sidebar .nav-dmarc { order: 4; }
+  .sidebar .nav-admin { order: 5; }
+  /* The temp start page has the section nav on phones now; lift the
+   * footer content above the fixed bar. (Padding on main cannot move
+   * the footer: the shell is min-height 100dvh and main is flex:1, so
+   * the slack absorbs it. Padding the footer itself moves its links.) */
+  #app:has(> .mobile-nav) > .site-footer { padding-bottom: calc(var(--iris-space-4) + 72px); }
   .folder-tabs { display: flex; gap: var(--iris-space-1); overflow-x: auto; scrollbar-width: none; padding: var(--iris-space-2) var(--iris-space-3); border-bottom: var(--iris-rule-hair); background: var(--iris-surface); flex: none; }
   .folder-tabs::-webkit-scrollbar { display: none; }
   .folder-tab { flex: none; display: inline-flex; align-items: center; gap: 6px; height: 34px; padding: 0 var(--iris-space-3); border: 1px solid var(--iris-rule); border-radius: 999px; font-size: var(--iris-text-sm); font-weight: 500; color: var(--iris-text-secondary); text-decoration: none; }
@@ -733,6 +815,18 @@ dialog.confirm h2 { font-family: var(--iris-font-display); font-weight: 800; fon
 .organize-inner { width: 100%; max-width: 760px; margin: 0 auto; padding: var(--iris-space-6) var(--iris-space-4) var(--iris-space-10); display: flex; flex-direction: column; gap: var(--iris-space-6); }
 .org-section { display: flex; flex-direction: column; align-items: flex-start; gap: var(--iris-space-3); padding: var(--iris-space-5); border: 1.5px solid var(--iris-ink); border-radius: var(--iris-radius-1); background: var(--iris-surface); }
 .org-section h2 { font-family: var(--iris-font-display); font-weight: 800; font-size: var(--iris-text-h4); }
+.org-section h3 { font-family: var(--iris-font-display); font-weight: 800; font-size: var(--iris-text-h4); margin-top: var(--iris-space-4); }
+/* ---------- Integration apps form (admin) ---------- */
+.admin-app-form { display: flex; flex-direction: column; gap: var(--iris-space-3); width: 100%; }
+.admin-app-form input, .admin-app-form textarea { width: 100%; padding: var(--iris-space-2) var(--iris-space-3); border: 1.5px solid var(--iris-stone); border-radius: var(--iris-radius-1); background: var(--iris-cream-raised); color: var(--iris-text); font-size: 1rem; }
+.admin-app-form input { height: 42px; }
+.admin-app-form textarea { min-height: 64px; resize: vertical; }
+.admin-app-form input:focus, .admin-app-form textarea:focus { outline: none; border-color: var(--iris-ink); box-shadow: 0 0 0 3px rgb(22 19 15 / 0.12); }
+.admin-app-form input:disabled { opacity: 0.6; }
+.admin-templates { display: flex; flex-direction: column; gap: var(--iris-space-3); }
+.admin-template { border: var(--iris-rule-hair); border-radius: var(--iris-radius-1); padding: var(--iris-space-3); display: flex; flex-direction: column; gap: var(--iris-space-3); }
+.admin-template-row { display: flex; gap: var(--iris-space-3); }
+.admin-template-row .field { flex: 1; min-width: 0; }
 .org-list { list-style: none; margin: 0; padding: 0; width: 100%; border-top: var(--iris-rule-hair); }
 .org-row { display: flex; align-items: center; gap: var(--iris-space-3); min-height: 48px; border-bottom: var(--iris-rule-hair); }
 .org-name { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: var(--iris-text-sm); }
@@ -764,7 +858,6 @@ dialog.confirm h2 { font-family: var(--iris-font-display); font-weight: 800; fon
 @media (max-width: 767px) {
   .org-form { grid-template-columns: 1fr; }
   .org-section { padding: var(--iris-space-4); }
-  .organize-top .account-chip { display: none; }
 }
 
 /* ---------- Admin dashboard ---------- */
@@ -780,3 +873,22 @@ dialog.confirm h2 { font-family: var(--iris-font-display); font-weight: 800; fon
 .admin-table th { font-size: var(--iris-text-label); letter-spacing: var(--iris-tracking-label); text-transform: uppercase; color: var(--iris-text-secondary); white-space: nowrap; }
 .admin-table td { font-variant-numeric: tabular-nums; }
 .admin-actions { display: inline-flex; flex-wrap: wrap; gap: var(--iris-space-2); }
+.admin-scopes { display: flex; flex-wrap: wrap; gap: var(--iris-space-2) var(--iris-space-4); }
+.admin-scope { display: inline-flex; align-items: center; gap: 6px; font-family: var(--iris-font-mono); font-size: var(--iris-text-sm); cursor: pointer; }
+.admin-scope input { width: 16px; height: 16px; accent-color: var(--iris-ink); }
+.admin-secret { display: flex; flex-direction: column; gap: var(--iris-space-3); }
+.admin-secret[hidden] { display: none; }
+.admin-secret-row { display: flex; gap: var(--iris-space-2); align-items: center; }
+.admin-secret-row input { flex: 1; height: 42px; padding: 0 var(--iris-space-3); border: 1.5px solid var(--iris-stone); border-radius: var(--iris-radius-1); background: var(--iris-cream-raised); color: var(--iris-text); font-family: var(--iris-font-mono); font-size: var(--iris-text-sm); }
+
+/* ---------- Phones: instant navigation ---------- */
+/* The pane-head fade and the staggered message rows made every tap look
+ * like the old page was lingering under the new one on a slow phone.
+ * This block must stay AFTER the Motion rules above: same specificity,
+ * later wins. */
+@media (max-width: 767px) {
+  .pane-head, .temp-list-head, .expiry-rail,
+  .message-list.stagger .msg-item,
+  .mail-layout[data-view="list"] .list-pane,
+  .reader-body > * { animation: none; }
+}

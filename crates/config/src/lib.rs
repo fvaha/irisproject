@@ -40,6 +40,42 @@ pub struct Config {
     /// is never POSTed to an arbitrary or plaintext URL.
     pub turnstile_siteverify_url: String,
     pub stalwart_api_url: String,
+    /// Stalwart management (JMAP) API. In the packaged deployment it
+    /// shares the single loopback HTTP listener on 127.0.0.1:8080 with
+    /// the user JMAP API above (the installer binds one HTTP listener
+    /// there and points both URLs at it; see
+    /// `packaging/src/usr/lib/iris/iris-setup.py`). Outside that
+    /// deployment the two need not share a port: the user JMAP API
+    /// defaults to `http://localhost:8092` (`STALWART_API_URL`), so a
+    /// local or manual install keeps the management API on 8080 while
+    /// user JMAP stays on 8092. Only the alias and catch-all
+    /// endpoints talk to it, with the admin credential below. Read
+    /// from `STALWART_MANAGEMENT_URL`.
+    pub stalwart_management_url: String,
+    /// Stalwart admin credential for the management API (alias and
+    /// catch-all changes). Read from `STALWART_ADMIN_USER` /
+    /// `STALWART_ADMIN_PASSWORD`. Both must be set for the alias and
+    /// catch-all endpoints to answer; when either is empty those
+    /// endpoints fail closed with 503 `aliases_unavailable` (see
+    /// `stalwart_admin_configured`). The account must hold the
+    /// `sysAccountGet`, `sysAccountUpdate`, `sysDomainGet` and
+    /// `sysDomainUpdate` permissions (a System Administrator role
+    /// account). Never shipped to the browser.
+    pub stalwart_admin_user: String,
+    pub stalwart_admin_password: String,
+    /// Dedicated mailbox for the heartbeat mail roundtrip
+    /// (`GET /heartbeat?roundtrip=true`): the probe sends a test
+    /// message from this mailbox to itself and deletes it after
+    /// delivery is confirmed. Read from
+    /// `IRIS_HEARTBEAT_MAILBOX_USER` / `IRIS_HEARTBEAT_MAILBOX_PASSWORD`.
+    /// Both must be set for the roundtrip to run; when either is
+    /// empty the roundtrip check reports `disabled` and never fails
+    /// the endpoint (see `heartbeat_mailbox_configured`). Never the
+    /// demo mailbox: the roundtrip deletes what it sends, and the
+    /// demo account must not be disturbed. Never shipped to the
+    /// browser.
+    pub heartbeat_mailbox_user: String,
+    pub heartbeat_mailbox_password: String,
     pub temp_inbox_domain: String,
     pub temp_inbox_default_expiry_hours: u32,
     /// Catch-all sink mailbox for the temp domain (not an admin account).
@@ -51,6 +87,10 @@ pub struct Config {
     pub send_external: bool,
     /// Resend API key; when set, mail to other domains is relayed through Resend.
     pub resend_api_key: String,
+    /// Brevo API key; when set, Brevo is the second provider in the
+    /// outbound relay chain (after Resend), tried when Resend answers
+    /// with a definitive HTTP refusal.
+    pub brevo_api_key: String,
     /// Fixed sender identity for the Iris transactional-email API.
     pub integration_email_from: String,
     /// Explicit opt-in for integration email delivery; defaults to disabled.
@@ -75,6 +115,9 @@ pub struct Config {
     pub password_reset_public_origin: String,
     /// Relay endpoint; production is pinned to the official Resend endpoint.
     pub resend_api_url: String,
+    /// Brevo relay endpoint; production is pinned to the official
+    /// Brevo endpoint, mirroring `resend_api_url`.
+    pub brevo_api_url: String,
     /// Separate origin that serves HTML mail bodies (e.g.
     /// `https://mail-content.example.com`). Empty = disabled: the web keeps
     /// rendering HTML mail in a same-origin srcdoc iframe. Only used to
@@ -97,6 +140,8 @@ impl Config {
         let env = std::env::var("IRIS_ENV").unwrap_or_else(|_| "development".to_string());
         let resend_api_url =
             resend_api_endpoint(&env, std::env::var("IRIS_RESEND_API_URL").ok().as_deref());
+        let brevo_api_url =
+            brevo_api_endpoint(&env, std::env::var("IRIS_BREVO_API_URL").ok().as_deref());
         let turnstile_siteverify_url = turnstile_siteverify_endpoint(
             &env,
             std::env::var("TURNSTILE_SITEVERIFY_URL").ok().as_deref(),
@@ -104,6 +149,10 @@ impl Config {
         let turnstile_hostnames = parse_turnstile_hostnames(
             &env,
             &std::env::var("TURNSTILE_HOSTNAMES").unwrap_or_default(),
+        )?;
+        let stalwart_management_url = validate_stalwart_management_url(
+            &std::env::var("STALWART_MANAGEMENT_URL")
+                .unwrap_or_else(|_| "http://127.0.0.1:8080".to_string()),
         )?;
         Ok(Self {
             env,
@@ -123,6 +172,16 @@ impl Config {
             turnstile_siteverify_url,
             stalwart_api_url: std::env::var("STALWART_API_URL")
                 .unwrap_or_else(|_| "http://localhost:8092".to_string()),
+            stalwart_management_url,
+            stalwart_admin_user: std::env::var("STALWART_ADMIN_USER")
+                .map(|v| v.trim().to_owned())
+                .unwrap_or_default(),
+            stalwart_admin_password: std::env::var("STALWART_ADMIN_PASSWORD").unwrap_or_default(),
+            heartbeat_mailbox_user: std::env::var("IRIS_HEARTBEAT_MAILBOX_USER")
+                .map(|v| v.trim().to_owned())
+                .unwrap_or_default(),
+            heartbeat_mailbox_password: std::env::var("IRIS_HEARTBEAT_MAILBOX_PASSWORD")
+                .unwrap_or_default(),
             temp_inbox_domain: std::env::var("TEMP_INBOX_DOMAIN")
                 .unwrap_or_else(|_| "inbox.example.com".to_string()),
             temp_inbox_default_expiry_hours: std::env::var("TEMP_INBOX_DEFAULT_EXPIRY_HOURS")
@@ -140,6 +199,7 @@ impl Config {
             send_external: std::env::var("SEND_EXTERNAL")
                 .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
             resend_api_key: std::env::var("RESEND_API_KEY").unwrap_or_default(),
+            brevo_api_key: std::env::var("BREVO_API_KEY").unwrap_or_default(),
             integration_email_from: std::env::var("IRIS_INTEGRATION_EMAIL_FROM")
                 .unwrap_or_default(),
             integration_email_enabled: std::env::var("IRIS_INTEGRATION_EMAIL_ENABLED")
@@ -161,6 +221,7 @@ impl Config {
                 std::env::var("TIMELESS_PUBLIC_ORIGIN").ok(),
             ),
             resend_api_url,
+            brevo_api_url,
             mail_content_origin: normalize_mail_content_origin(
                 std::env::var("MAIL_CONTENT_ORIGIN").ok().as_deref(),
             ),
@@ -169,6 +230,38 @@ impl Config {
             ),
         })
     }
+}
+
+/// True when the Stalwart admin credential is fully configured: both
+/// the user and the password are set. The alias and catch-all endpoints
+/// fail closed (503 `aliases_unavailable`) while this is false.
+pub fn stalwart_admin_configured(user: &str, password: &str) -> bool {
+    !user.trim().is_empty() && !password.is_empty()
+}
+
+impl Config {
+    /// True when this config carries a usable Stalwart admin credential
+    /// (see `stalwart_admin_configured`).
+    pub fn stalwart_admin_configured(&self) -> bool {
+        stalwart_admin_configured(&self.stalwart_admin_user, &self.stalwart_admin_password)
+    }
+
+    /// True when this config carries a usable heartbeat mailbox
+    /// credential (see `heartbeat_mailbox_configured`).
+    pub fn heartbeat_mailbox_configured(&self) -> bool {
+        heartbeat_mailbox_configured(
+            &self.heartbeat_mailbox_user,
+            &self.heartbeat_mailbox_password,
+        )
+    }
+}
+
+/// True when the heartbeat roundtrip mailbox credential is fully
+/// configured: both the user and the password are set. The roundtrip
+/// check reports `disabled` while this is false, and never fails the
+/// endpoint — unlike the admin credential, which fails closed.
+pub fn heartbeat_mailbox_configured(user: &str, password: &str) -> bool {
+    !user.trim().is_empty() && !password.is_empty()
 }
 
 /// Parse `IRIS_ADMIN_EMAILS` (comma-separated, lowercased, trimmed).
@@ -284,6 +377,129 @@ fn parse_turnstile_hostnames(env: &str, raw: &str) -> anyhow::Result<Vec<String>
     Ok(hostnames)
 }
 
+/// Validate `STALWART_MANAGEMENT_URL` at startup. The admin client
+/// sends the Stalwart admin credential (Basic auth) to this URL, so it
+/// must stay loopback-only: an `http`/`https` scheme, a loopback host
+/// (`127.0.0.0/8`, bracketed `::1`, or `localhost`), no embedded
+/// userinfo, no query or fragment (either would swallow the `/jmap/`
+/// path the admin client appends), and a port in range when one is
+/// given. A bare IPv6 authority is not a valid HTTP URL, so it is
+/// rejected in favour of the bracketed form; a bracketed IPv4
+/// address is rejected too, since no URL parser accepts it even
+/// though it reads as loopback. The whole value must also parse with
+/// the same URL parser the admin HTTP client (reqwest) uses, so a
+/// host no real parser accepts — e.g. `bad space.localhost`, which
+/// slips past the `.localhost` suffix check — is rejected here
+/// instead of failing every request later. Anything else fails
+/// startup (`from_env` returns `Err`), never silently. The error
+/// message never echoes the supplied value, so a rejected URL cannot
+/// leak embedded credentials into startup logs. Pure so it can be
+/// unit-tested without touching process env.
+fn validate_stalwart_management_url(raw: &str) -> anyhow::Result<String> {
+    let url = raw.trim();
+    let err = || {
+        anyhow::anyhow!(
+            "STALWART_MANAGEMENT_URL must be an http(s) URL with a loopback host and no userinfo, e.g. http://127.0.0.1:8080"
+        )
+    };
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return Err(err());
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return Err(err());
+    }
+    // Authority is everything up to the first path/query/fragment mark.
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains(['@', '\\']) {
+        return Err(err());
+    }
+    // A query or fragment would swallow the `/jmap/` path the admin
+    // client appends (`crates/mail/src/admin.rs`), so reject it even
+    // though the authority itself is fine.
+    if rest[authority_end..].contains(['?', '#']) {
+        return Err(err());
+    }
+    // Split off the port, if any. A bracketed IPv6 literal keeps its
+    // brackets here; a bare IPv6 literal is rejected outright (see
+    // below). Anything else with one ':' is host:port.
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some((host, after)) = bracketed.split_once(']') else {
+            return Err(err());
+        };
+        // Brackets are only for IPv6 literals: `[127.0.0.1]` reads
+        // as loopback below (the brackets strip off and the IPv4
+        // parses) but no URL parser accepts it — reqwest rejects it
+        // as an invalid IPv6 address — so every request would fail.
+        // The same holds for any other bracketed non-IPv6 host such
+        // as `[localhost]`, so the diagnostic names the general case.
+        if host.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(anyhow::anyhow!(
+                "STALWART_MANAGEMENT_URL has a bracketed host that is not a valid IPv6 address; brackets are only for IPv6 literals, e.g. http://127.0.0.1:8080"
+            ));
+        }
+        if !after.is_empty() {
+            let Some(port) = after.strip_prefix(':') else {
+                return Err(err());
+            };
+            if !valid_port(port) {
+                return Err(err());
+            }
+        }
+        format!("[{host}]")
+    } else if authority.matches(':').count() > 1 {
+        // Bare IPv6 authority (e.g. `http://::1`): not a valid HTTP
+        // URL, so reqwest would fail every request against it. Use
+        // the bracketed form instead.
+        return Err(anyhow::anyhow!(
+            "STALWART_MANAGEMENT_URL has a bare IPv6 authority; use the bracketed form, e.g. http://[::1]:8080"
+        ));
+    } else if let Some((host, port)) = authority.split_once(':') {
+        if !valid_port(port) {
+            return Err(err());
+        }
+        host.to_string()
+    } else {
+        authority.to_string()
+    };
+    // The parse gate above strips ASCII tab/newline from the input
+    // before parsing (WHATWG rule), so a tab inside the host would
+    // still parse — as a different, shorter hostname. Reject any
+    // whitespace or control character in the raw host outright, so
+    // the hostname the validator sees is the one the client uses.
+    if host
+        .bytes()
+        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+    {
+        return Err(err());
+    }
+    if !is_loopback_hostname(&host.to_lowercase()) {
+        return Err(err());
+    }
+    // Parse gate, last: the admin client hands this string to
+    // reqwest, so it must parse with the same URL parser reqwest
+    // uses. This rejects hosts no parser accepts (a space in the
+    // host, ...) that the hand-rolled checks above would otherwise
+    // let through. It runs after those checks so their specific
+    // diagnostics (bare IPv6, bracketed non-IPv6) are kept. The
+    // parsed URL is only a gate: the trimmed raw string is still
+    // what is returned and handed to the client, so accepted URLs
+    // keep their exact spelling.
+    if url::Url::parse(url).is_err() {
+        return Err(err());
+    }
+    Ok(url.to_string())
+}
+
+/// True when `port` is a usable listener port: all digits, fits in a
+/// `u16`, and not 0 (port 0 is never a listener, matching
+/// `is_local_http_endpoint` below).
+fn valid_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|port| port > 0)
+}
+
 /// True for hostnames that point at this machine: `localhost` (and
 /// `*.localhost`), the whole `127.0.0.0/8` range, and IPv6 loopback
 /// `::1` in any textual form (including `[::1]` and the expanded
@@ -338,6 +554,23 @@ fn resend_api_endpoint(env: &str, override_url: Option<&str>) -> String {
     }
 }
 
+/// Brevo relay endpoint. Mirrors `resend_api_endpoint`: production
+/// is pinned to Brevo's official send endpoint, so a misconfigured
+/// deploy can never POST the secret key to an arbitrary host.
+fn brevo_api_endpoint(env: &str, override_url: Option<&str>) -> String {
+    const BREVO_URL: &str = "https://api.brevo.com/v3/smtp/email";
+    if env.eq_ignore_ascii_case("production") {
+        return BREVO_URL.to_string();
+    }
+    match override_url
+        .map(str::trim)
+        .filter(|url| is_local_http_endpoint(url))
+    {
+        Some(url) => url.to_string(),
+        None => BREVO_URL.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,6 +589,35 @@ mod tests {
             resend_api_endpoint("development", Some("http://127.0.0.1:8765")),
             "http://127.0.0.1:8765"
         );
+    }
+
+    #[test]
+    fn brevo_production_ignores_local_relay_override() {
+        assert_eq!(
+            brevo_api_endpoint("production", Some("http://127.0.0.1:8765")),
+            "https://api.brevo.com/v3/smtp/email"
+        );
+    }
+
+    #[test]
+    fn brevo_development_uses_configured_local_relay_override() {
+        assert_eq!(
+            brevo_api_endpoint("development", Some("http://127.0.0.1:8765")),
+            "http://127.0.0.1:8765"
+        );
+    }
+
+    #[test]
+    fn brevo_rejects_localhost_userinfo_tricks_that_target_remote_hosts() {
+        for url in [
+            "http://localhost:8765@attacker.invalid/smtp/email",
+            "http://127.0.0.1:8765@attacker.invalid/smtp/email",
+        ] {
+            assert_eq!(
+                brevo_api_endpoint("development", Some(url)),
+                "https://api.brevo.com/v3/smtp/email"
+            );
+        }
     }
 
     #[test]
@@ -512,6 +774,220 @@ mod tests {
             normalize_mail_content_origin(Some("http://mail-content.example.com")),
             ""
         );
+    }
+
+    #[test]
+    fn stalwart_management_url_accepts_loopback_forms() {
+        for good in [
+            "http://127.0.0.1:8080",
+            "https://127.0.0.1:8080",
+            "http://127.0.0.2:8080",
+            "http://127.9.9.9:8080",
+            "http://localhost:8080",
+            "http://localhost",
+            "http://127.0.0.1",
+            "http://[::1]:8080",
+            "http://[::1]",
+        ] {
+            assert!(
+                validate_stalwart_management_url(good).is_ok(),
+                "{good} must be accepted"
+            );
+        }
+        // Surrounding whitespace is trimmed.
+        assert_eq!(
+            validate_stalwart_management_url("  http://127.0.0.1:8080  ").unwrap(),
+            "http://127.0.0.1:8080"
+        );
+    }
+
+    #[test]
+    fn stalwart_management_url_error_never_echoes_credentials() {
+        // A rejected URL may carry embedded credentials, and this error
+        // is printed at startup by `Config::from_env().expect("config")`,
+        // so the message must never contain the supplied value.
+        for bad in [
+            "http://user:s3cret-pass@127.0.0.1:8080",
+            "http://admin:hunter2@example.com:8080",
+        ] {
+            let err = validate_stalwart_management_url(bad)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                !err.contains("s3cret-pass") && !err.contains("hunter2"),
+                "{bad} leaked its credential into the error: {err}"
+            );
+            assert!(
+                !err.contains(bad),
+                "error must not echo the rejected URL: {err}"
+            );
+            // The message still shows a correct example URL.
+            assert!(
+                err.contains("http://127.0.0.1:8080"),
+                "error must show a correct example URL: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn stalwart_management_url_rejects_query_and_fragment() {
+        // The admin client appends `/jmap/` to this URL, so a query or
+        // fragment would swallow that path and post to the wrong endpoint.
+        for bad in [
+            "http://127.0.0.1:8080?x=1",
+            "http://127.0.0.1:8080/?x=1",
+            "http://127.0.0.1:8080#frag",
+            "http://127.0.0.1:8080/#frag",
+            "http://127.0.0.1:8080/jmap?x=1",
+            "http://localhost:8080/path?next=/jmap/",
+        ] {
+            assert!(
+                validate_stalwart_management_url(bad).is_err(),
+                "{bad} must be rejected"
+            );
+        }
+        // A plain path is still accepted; only query/fragment are new
+        // rejections here.
+        assert!(validate_stalwart_management_url("http://127.0.0.1:8080/jmap").is_ok());
+    }
+
+    #[test]
+    fn stalwart_management_url_rejects_out_of_range_ports() {
+        for bad in [
+            "http://127.0.0.1:65536",
+            "http://127.0.0.1:99999",
+            "http://[::1]:65536",
+            "http://[::1]:99999",
+            // Port 0 is never a listener (matches `is_local_http_endpoint`).
+            "http://127.0.0.1:0",
+            "http://[::1]:0",
+        ] {
+            assert!(
+                validate_stalwart_management_url(bad).is_err(),
+                "{bad} must be rejected"
+            );
+        }
+        // Boundary: 65535 is the largest valid port.
+        assert!(validate_stalwart_management_url("http://127.0.0.1:65535").is_ok());
+        assert!(validate_stalwart_management_url("http://[::1]:65535").is_ok());
+    }
+
+    #[test]
+    fn stalwart_management_url_rejects_bare_ipv6() {
+        for bad in ["http://::1", "http://0:0:0:0:0:0:0:1", "http://::1:8080"] {
+            let err = validate_stalwart_management_url(bad)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("[::1]"),
+                "{bad} must point at the bracketed form: {err}"
+            );
+        }
+        // The bracketed forms stay accepted.
+        assert!(validate_stalwart_management_url("http://[::1]:8080").is_ok());
+        assert!(validate_stalwart_management_url("http://[::1]").is_ok());
+    }
+
+    #[test]
+    fn stalwart_management_url_rejects_bracketed_ipv4() {
+        // `[127.0.0.1]` reads as loopback (the brackets strip off
+        // and the IPv4 parses) but no URL parser accepts it:
+        // reqwest rejects it as an invalid IPv6 address, so a URL
+        // that passed validation would fail every request.
+        for bad in ["http://[127.0.0.1]:8080", "http://[127.0.0.1]"] {
+            let err = validate_stalwart_management_url(bad)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("http://127.0.0.1:8080"),
+                "{bad} must point at the unbracketed form: {err}"
+            );
+        }
+        // The diagnostic names the general case, so a bracketed
+        // non-IPv6 hostname gets an accurate message too.
+        let err = validate_stalwart_management_url("http://[localhost]:8080")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("bracketed host that is not a valid IPv6 address"),
+            "[localhost] must get the general bracketed-host diagnostic: {err}"
+        );
+        // The bracketed IPv6 forms stay accepted.
+        assert!(validate_stalwart_management_url("http://[::1]:8080").is_ok());
+        assert!(validate_stalwart_management_url("http://[::1]").is_ok());
+    }
+
+    #[test]
+    fn stalwart_management_url_rejects_whitespace_in_host() {
+        // `bad space.localhost` ends with `.localhost`, so the suffix
+        // check alone lets it through — but no URL parser accepts a
+        // space in the host (Node and reqwest's `url` crate both
+        // reject it), so a URL that passed validation would fail
+        // every request. The validator now gates on the same parser
+        // the admin HTTP client uses.
+        for bad in [
+            "http://bad space.localhost:8080",
+            "http://bad space.localhost",
+            // A tab is stripped by the WHATWG parser before parsing,
+            // so the parse gate alone would accept this as
+            // `badspace.localhost`; the raw host is rejected outright
+            // instead, so the validated hostname is the one used.
+            "http://bad\tspace.localhost:8080",
+            "http://bad\nspace.localhost:8080",
+        ] {
+            assert!(
+                validate_stalwart_management_url(bad).is_err(),
+                "{bad:?} must be rejected"
+            );
+        }
+        // The plain `.localhost` forms stay accepted.
+        assert!(validate_stalwart_management_url("http://foo.localhost:8080").is_ok());
+        assert!(validate_stalwart_management_url("http://localhost:8080").is_ok());
+    }
+
+    #[test]
+    fn stalwart_management_url_rejects_non_loopback_and_userinfo() {
+        for bad in [
+            "",
+            "127.0.0.1:8080",
+            "ftp://127.0.0.1:8080",
+            "http://",
+            "http://example.com:8080",
+            "http://192.168.1.1:8080",
+            "http://10.0.0.1:8080",
+            "http://stalwart:8080",
+            "http://[::2]:8080",
+            "http://user:pass@127.0.0.1:8080",
+            "http://127.0.0.1:8080@attacker.invalid/",
+            "http://localhost:8080@attacker.invalid/",
+            "http://127.0.0.1:abc/",
+            "http://127.0.0.1:/",
+            "http://[::1/",
+            "https://attacker.invalid@127.0.0.1:8080",
+        ] {
+            assert!(
+                validate_stalwart_management_url(bad).is_err(),
+                "{bad} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn stalwart_admin_needs_both_user_and_password() {
+        assert!(stalwart_admin_configured("admin", "secret"));
+        assert!(!stalwart_admin_configured("", "secret"));
+        assert!(!stalwart_admin_configured("   ", "secret"));
+        assert!(!stalwart_admin_configured("admin", ""));
+        assert!(!stalwart_admin_configured("", ""));
+    }
+
+    #[test]
+    fn heartbeat_mailbox_needs_both_user_and_password() {
+        assert!(heartbeat_mailbox_configured("hb@example.test", "secret"));
+        assert!(!heartbeat_mailbox_configured("", "secret"));
+        assert!(!heartbeat_mailbox_configured("   ", "secret"));
+        assert!(!heartbeat_mailbox_configured("hb@example.test", ""));
+        assert!(!heartbeat_mailbox_configured("", ""));
     }
 
     #[test]
