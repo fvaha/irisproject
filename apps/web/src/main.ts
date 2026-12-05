@@ -423,7 +423,8 @@ function xrayBadge(r: XrayReport) {
       : null
     panel.append(h('p', { className: 'xray-meta' }, metaLine), reasonList, ...(members ? [members] : []))
   }
-  const wrap = h('div', { className: 'xray' }, chip, panel)
+  const wrap = h('div', { className: 'xray' }, chip,
+    h('span', { className: 'xray-scan' }, 'scanned with vaha-mailxray'), panel)
   return wrap
 }
 /** Mint a one-time render URL for `src` mode, or null when the separate
@@ -3604,6 +3605,17 @@ async function renderAdmin() {
       h('div', { className: 'field' }, h('label', {}, 'Action'), auditAction),
       h('div', { className: 'field' }, h('label', {}, 'User'), auditUser),
       btn('btn btn-secondary btn-sm', 'Filter', undefined, { onclick: () => { void loadAudit(true) } }))
+    let xrayStatus = 'Checking…'
+    try {
+      const xr = await api<{ enabled: boolean; reachable: boolean; latency_ms: number }>('/api/v1/mailxray/status')
+      xrayStatus = !xr.enabled
+        ? 'Off. MAILXRAY_URL is empty, so attachments are not inspected and no verdict is shown.'
+        : xr.reachable
+          ? `On. The inspector answers in ${xr.latency_ms} ms and every attachment is checked before delivery.`
+          : 'On, but the inspector is not answering. Mail is delivered uninspected until it is back; that is deliberate, so a filter outage never stops mail.'
+    } catch {
+      xrayStatus = 'Status unavailable.'
+    }
     body.replaceChildren(title, intro,
       h('div', { className: 'admin-stats' },
         stat('Users', String(s.users.total)),
@@ -3632,6 +3644,8 @@ async function renderAdmin() {
           ['Transactional email', s.quotas.integration_email_enabled ? 'enabled' : 'disabled'],
           ['Outbound relay', s.quotas.relay_providers.length ? s.quotas.relay_providers.join(', ') : 'not configured'],
         ])),
+      section('Attachment inspection', 'PDF, Office files, archives and executables are inspected by mailxray before delivery. A blocked attachment is refused at SMTP time; a suspicious one arrives marked X-Quarantine.',
+        h('p', { className: 'muted' }, xrayStatus)),
       section('Delivery', 'Transactional email is the API that lets companion apps send auth mail. User sends are counted in aggregate only; individual sends are not attributed.',
         h('p', { className: 'muted' }, `Last 24h: ${countsText(t24)}`),
         h('p', { className: 'muted' }, `Last 7 days: ${countsText(s.delivery.transactional_last_7d)}`),

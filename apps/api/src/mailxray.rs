@@ -208,3 +208,35 @@ pub async fn report(
         .map_err(|_| ApiError(StatusCode::BAD_GATEWAY, "mailxray_error"))?;
     Ok(Json(report).into_response())
 }
+
+/// Status for the admin dashboard: is the feature on, and does the daemon answer.
+#[derive(serde::Serialize)]
+pub struct Status {
+    enabled: bool,
+    reachable: bool,
+    latency_ms: u64,
+}
+
+pub async fn status(
+    State(s): S,
+    axum::Extension(u): axum::Extension<CurrentUser>,
+) -> ApiResult {
+    crate::admin::require_admin(&s.config, &u.email)?;
+    let Ok(base) = base() else {
+        return Ok(Json(Status { enabled: false, reachable: false, latency_ms: 0 }).into_response());
+    };
+    let started = std::time::Instant::now();
+    let reachable = http()
+        .get(format!("{base}/health"))
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await
+        .map(|r| r.status().is_success())
+        .unwrap_or(false);
+    Ok(Json(Status {
+        enabled: true,
+        reachable,
+        latency_ms: started.elapsed().as_millis() as u64,
+    })
+    .into_response())
+}
