@@ -1040,3 +1040,6 @@ dialog.confirm h2 { font-family: var(--iris-font-display); font-weight: 800; fon
 .blocked-row.is-current { background: var(--iris-cream-sunk); box-shadow: inset 3px 0 0 var(--iris-vermilion); }
 .blocked-detail { padding: 24px 28px; }
 .blocked-reasons { margin: 6px 0 16px; padding-left: 18px; }
+
+.blocked-row.is-unread .blocked-head strong { font-weight: 800; }
+.blocked-row .iris-mark { margin-right: 6px; }

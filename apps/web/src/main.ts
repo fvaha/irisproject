@@ -1762,9 +1762,9 @@ async function renderMailbox(view: MailView = { kind: 'role', role: 'inbox' }) {
 
   void (async () => {
     try {
-      const r = await api<{ blocked: { at_ms: number }[] }>('/api/v1/mailxray/blocked')
-      const seen = blockedSeenAt(account?.email ?? '')
-      const unseen = r.blocked.filter((b) => b.at_ms > seen).length
+      const r = await api<{ blocked: { at_ms: number; from: string; queue?: string }[] }>('/api/v1/mailxray/blocked')
+      const read = blockedReadSet(account?.email ?? '')
+      const unseen = r.blocked.filter((b) => !read.has(blockedKey(b))).length
       blockedCount.textContent = unseen ? String(unseen) : ''
     } catch { /* no inspector: no count */ }
   })()
@@ -3284,10 +3284,18 @@ type BlockedRow = {
   attachments: { name: string; codes: string[] }[]
 }
 
-/** When this browser last looked at the Blocked list, so the badge counts what is
- *  new to the person reading it, the way an unread count does. */
-const blockedSeenKey = (email: string) => `iris.blockedSeen.${email.toLowerCase()}`
-const blockedSeenAt = (email: string) => Number(localStorage.getItem(blockedSeenKey(email)) ?? 0)
+/** Which refusals this browser has opened, like read state for a message. Keyed
+ *  per account and capped, so the badge counts what is actually new. */
+const blockedReadKey = (email: string) => `iris.blockedRead.${email.toLowerCase()}`
+const blockedReadSet = (email: string): Set<string> => {
+  try { return new Set(JSON.parse(localStorage.getItem(blockedReadKey(email)) ?? '[]') as string[]) } catch { return new Set() }
+}
+const blockedMarkRead = (email: string, key: string) => {
+  const set = blockedReadSet(email)
+  set.add(key)
+  localStorage.setItem(blockedReadKey(email), JSON.stringify([...set].slice(-500)))
+}
+const blockedKey = (b: { at_ms: number; from: string; queue?: string }) => b.queue ?? `${b.at_ms}:${b.from}`
 
 /** Plain words for the inspector's reason codes, so a refusal is readable. */
 const XRAY_CODES: Record<string, string> = {
@@ -3312,7 +3320,18 @@ async function renderBlocked() {
   setPage({ title: 'Blocked', description: 'Messages refused because an attachment was not clean.', path: '/#/blocked', noindex: true })
   const logout = btn('btn btn-ghost btn-icon-sm', 'Sign out', 'logout')
   logout.onclick = async () => { busy(logout, ''); signOut(); await api('/auth/logout', { method: 'POST' }).catch(() => {}); location.hash = '#/signed-out' }
+
+  let query = ''
+  let rows: BlockedRow[] = []
+  const read = blockedReadSet(email)
+  const matches = (b: BlockedRow) => {
+    if (!query) return true
+    const hay = [b.from, b.subject, b.verdict, ...b.attachments.map((a) => a.name), ...b.attachments.flatMap((a) => a.codes)].join(' ').toLowerCase()
+    return hay.includes(query)
+  }
+
   const topbar = h('header', { className: 'topbar' }, brand(location.hostname),
+    searchBox((q) => { query = q.trim().toLowerCase(); draw() }),
     h('div', { className: 'topbar-right' }, accountChip(email), logout))
   const head = h('header', { className: 'pane-head' }, h('h1', { className: 'pane-title' }, 'Blocked'))
   const ui = mailShell({
@@ -3331,18 +3350,6 @@ async function renderBlocked() {
     idle: emptyState('shield', 'Nothing to open', 'A refused message never reaches your mailbox, so there is nothing to read here. The list on the left is the record.'),
   })
 
-  let rows: BlockedRow[] = []
-  try {
-    rows = (await api<{ blocked: BlockedRow[] }>('/api/v1/mailxray/blocked')).blocked
-  } catch { rows = [] }
-
-  // Reading the list is what clears the sidebar badge.
-  localStorage.setItem(blockedSeenKey(email), String(Date.now()))
-
-  if (!rows.length) {
-    ui.list.replaceChildren(emptyState('shield', 'Nothing refused', 'No message with a suspicious attachment has been stopped for your address.'))
-    return
-  }
   const detail = (b: BlockedRow) => {
     const names = b.attachments.map((a) => a.name).join(', ')
     const codes = [...new Set(b.attachments.flatMap((a) => a.codes))]
@@ -3358,21 +3365,42 @@ async function renderBlocked() {
         'Structural checks can be wrong, so if this was expected mail, ask the sender to resend the file as a link or inside an archive.')
     )
   }
-  const select = (row: HTMLElement, b: BlockedRow) => {
+
+  const open = (row: HTMLElement, b: BlockedRow) => {
     for (const el of ui.list.querySelectorAll('.blocked-row')) el.classList.toggle('is-current', el === row)
+    read.add(blockedKey(b))
+    blockedMarkRead(email, blockedKey(b))
+    row.classList.remove('is-unread')
+    row.querySelector('.iris-mark')?.remove()
     ui.readerBody.replaceChildren(detail(b))
     ui.show()
   }
-  ui.list.replaceChildren(h('div', { className: 'blocked-list' }, ...rows.map((b) => {
-    const row = h('button', { type: 'button', className: 'blocked-row' },
-      h('div', { className: 'blocked-head' },
-        h('strong', {}, b.attachments.map((a) => a.name).join(', ') || b.subject || '(no subject)'),
-        h('span', { className: 'muted' }, new Date(b.at_ms).toLocaleString())),
-      h('div', { className: 'blocked-meta' }, `from ${b.from}${b.subject ? ` · ${b.subject}` : ''}`),
-      h('div', { className: 'blocked-codes' }, b.attachments.flatMap((a) => a.codes).join(', ') || b.verdict))
-    row.onclick = () => select(row, b)
-    return row
-  })))
+
+  const draw = () => {
+    const shown = rows.filter(matches)
+    if (!shown.length) {
+      ui.list.replaceChildren(emptyState('shield', query ? 'No matches' : 'Nothing refused',
+        query ? `No refusal matches “${query}”.` : 'No message with a suspicious attachment has been stopped for your address.'))
+      return
+    }
+    ui.list.replaceChildren(h('div', { className: 'blocked-list' }, ...shown.map((b) => {
+      const unread = !read.has(blockedKey(b))
+      const row = h('button', { type: 'button', className: `blocked-row${unread ? ' is-unread' : ''}` },
+        h('div', { className: 'blocked-head' },
+          h('strong', {}, ...(unread ? [h('span', { className: 'iris-mark', title: 'New' }, h('span', { className: 'sr-only' }, 'New: '))] : []),
+            b.attachments.map((a) => a.name).join(', ') || b.subject || '(no subject)'),
+          h('span', { className: 'muted' }, new Date(b.at_ms).toLocaleString())),
+        h('div', { className: 'blocked-meta' }, `from ${b.from}${b.subject ? ` · ${b.subject}` : ''}`),
+        h('div', { className: 'blocked-codes' }, b.attachments.flatMap((a) => a.codes).join(', ') || b.verdict))
+      row.onclick = () => open(row, b)
+      return row
+    })))
+  }
+
+  try {
+    rows = (await api<{ blocked: BlockedRow[] }>('/api/v1/mailxray/blocked')).blocked
+  } catch { rows = [] }
+  draw()
 }
 
 // ---------- Admin dashboard ----------
