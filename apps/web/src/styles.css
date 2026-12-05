@@ -184,7 +184,9 @@ button:disabled { cursor: not-allowed; }
 }
 .topbar > * { margin: 0 var(--iris-space-4); }
 .brand { display: inline-flex; align-items: center; gap: var(--iris-space-2); min-width: 0; text-decoration: none; color: var(--iris-ink); }
-.brand-mark { display: inline-flex; align-items: center; gap: var(--iris-space-2); font-family: var(--iris-font-display); font-weight: 900; font-size: var(--iris-text-h3); letter-spacing: var(--iris-tracking-display); line-height: 1; }
+.brand-mark { display: inline-flex; align-items: center; gap: var(--iris-space-2); flex: none; }
+.brand-text { display: flex; flex-direction: column; justify-content: center; min-width: 0; gap: 1px; }
+.brand-name { font-family: var(--iris-font-display); font-weight: 900; font-size: var(--iris-text-h3); letter-spacing: var(--iris-tracking-display); line-height: 1; }
 .brand-mark .eye-mark { width: 22px; height: 13px; flex: none; }
 /* Deployment logo (branding.json "logoUrl") replaces the built-in mark. */
 .brand-logo { object-fit: contain; flex: none; }
@@ -192,7 +194,7 @@ button:disabled { cursor: not-allowed; }
 .wordmark .brand-logo { width: 26px; height: 26px; }
 .wordmark { display: inline-flex; align-items: center; gap: var(--iris-space-2); }
 .wordmark .eye-mark { width: 26px; height: 15px; flex: none; }
-.brand-sub { font-family: var(--iris-font-mono); font-size: var(--iris-text-label); letter-spacing: var(--iris-tracking-label); text-transform: uppercase; color: var(--iris-graphite); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; align-self: center; margin-top: 3px; }
+.brand-sub { font-family: var(--iris-font-mono); font-size: 10px; letter-spacing: 0.04em; text-transform: uppercase; color: var(--iris-stone); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: 1.2; }
 .topbar-search { display: flex; align-items: center; gap: var(--iris-space-2); height: 36px; padding: 0 var(--iris-space-3); border: 1px solid var(--iris-stone); border-radius: var(--iris-radius-1); background: var(--iris-cream-raised); font-size: var(--iris-text-sm); color: var(--iris-graphite); cursor: text; }
 .topbar-search:focus-within { border-color: var(--iris-ink); box-shadow: 0 0 0 3px rgb(22 19 15 / 0.12); }
 .topbar-search input { flex: 1; min-width: 0; border: 0; background: none; outline: none; color: var(--iris-text); }
@@ -501,7 +503,7 @@ div.form-error:not(:empty) { background: var(--iris-vermilion-wash); padding: va
   .nav-label, .nav-section, .sidebar-footer { display: none; }
   .nav-count { position: absolute; top: 4px; right: 4px; margin: 0; }
   .topbar .brand-sub, .synced { display: none; }
-  .brand-mark { font-size: var(--iris-text-h4); }
+  .brand-name { font-size: var(--iris-text-h4); }
   .reader { padding: var(--iris-space-6); }
   .reader-subject { font-size: var(--iris-text-h3); }
 }
@@ -990,14 +992,20 @@ dialog.confirm h2 { font-family: var(--iris-font-display); font-weight: 800; fon
 }
 
 /* The inspection credit: present, quiet, never competing with the filename. */
+/* Present but almost invisible: a quiet signature of the scan, not a label. */
 .xray-scan {
   font-family: var(--iris-font-mono);
-  font-size: 10px;
-  letter-spacing: 0;
+  font-size: 9px;
+  letter-spacing: 0.01em;
   text-transform: lowercase;
   color: var(--iris-stone);
+  opacity: 0.55;
+  margin-left: 1px;
+  white-space: nowrap;
+}
+
+.xray-scan::before {
+  content: "·";
+  margin-right: 5px;
   opacity: 0.7;
-  margin: 8px 0 0;
-  padding-top: 6px;
-  border-top: 1px solid var(--iris-border);
 }

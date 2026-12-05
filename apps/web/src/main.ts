@@ -133,7 +133,14 @@ const tempErrors: Record<string, string> = {
 const brandMark = (cls = 'eye-mark') => BRAND.logoUrl
   ? h('img', { src: BRAND.logoUrl, alt: '', className: `${cls} brand-logo` })
   : eyeMark(cls)
-const brand = (sub: string) => h('a', { href: '#/', className: 'brand', ariaLabel: `${BRAND.name} — home` }, h('span', { className: 'brand-mark' }, brandMark(), BRAND.name), h('span', { className: 'brand-sub' }, sub))
+// Icon, then the name with the host underneath it. The two used to sit side by
+// side, and the display face's negative tracking pushed the name over the
+// hostname, which read as one broken word.
+const brand = (sub: string) => h('a', { href: '#/', className: 'brand', ariaLabel: `${BRAND.name} — home` },
+  h('span', { className: 'brand-mark' }, brandMark()),
+  h('span', { className: 'brand-text' },
+    h('span', { className: 'brand-name' }, BRAND.name),
+    h('span', { className: 'brand-sub' }, sub)))
 
 // ---------- cat with trackable eyes ----------
 const CAT_BODY = `
@@ -421,10 +428,10 @@ function xrayBadge(r: XrayReport) {
           h('p', { className: 'muted' }, `Archive members (${entries.length}${r.details.listed === false ? ', not fully listed' : ''}):`),
           ...memberRows)
       : null
-    panel.append(h('p', { className: 'xray-meta' }, metaLine), reasonList, ...(members ? [members] : []),
-      h('p', { className: 'xray-scan' }, 'scanned with vaha-mailxray'))
+    panel.append(h('p', { className: 'xray-meta' }, metaLine), reasonList, ...(members ? [members] : []))
   }
-  const wrap = h('div', { className: 'xray' }, chip, panel)
+  const wrap = h('div', { className: 'xray' }, chip,
+    h('span', { className: 'xray-scan' }, 'scanned with vaha-mailxray'), panel)
   return wrap
 }
 /** Mint a one-time render URL for `src` mode, or null when the separate
