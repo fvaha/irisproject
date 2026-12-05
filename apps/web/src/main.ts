@@ -842,7 +842,7 @@ function searchBox(onSearch: (q: string) => void) {
 const matches = (m: Summary, q: string) => !q || `${m.from} ${m.subject} ${m.preview}`.toLowerCase().includes(q)
 
 // ---------- Mailbox ----------
-type FolderRole = 'inbox' | 'sent' | 'drafts' | 'archive' | 'trash'
+type FolderRole = 'inbox' | 'sent' | 'drafts' | 'archive' | 'trash' | 'junk'
 type FolderInfo = { id: string; role: FolderRole | 'custom'; name: string; total: number; unread: number }
 /** What a mailbox page lists: a standard folder, a custom folder, Starred, or one label. */
 type MailView = { kind: 'role'; role: FolderRole } | { kind: 'folder'; id: string } | { kind: 'starred' } | { kind: 'label'; name: string }
@@ -854,6 +854,7 @@ const FOLDERS: { role: FolderRole; label: string; icon: string; empty: [string, 
   { role: 'drafts', label: 'Drafts', icon: 'draft', empty: ['No drafts', 'Messages you start but don’t send are saved here.'] },
   { role: 'archive', label: 'Archive', icon: 'archive', empty: ['Archive is empty', 'Archive mail to clear your inbox without deleting it.'] },
   { role: 'trash', label: 'Trash', icon: 'trash', empty: ['Trash is empty', 'Deleted messages stay here until you delete them forever.'] },
+  { role: 'junk', label: 'Junk', icon: 'alert', empty: ['No junk', 'Mail the server marks as spam lands here, so a false positive stays reachable.'] },
 ]
 const folderHash = (r: FolderRole) => (r === 'inbox' ? '#/' : `#/${r}`)
 const folderMeta = (r: FolderRole) => FOLDERS.find((f) => f.role === r)!

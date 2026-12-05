@@ -439,7 +439,8 @@ mod tests {
     #[test]
     fn folder_whitelist() {
         assert_eq!(folder_role("trash").unwrap(), "trash");
-        assert!(folder_role("junk").is_err());
+        assert_eq!(folder_role("junk").unwrap(), "junk");
+        assert!(folder_role("nonsense").is_err());
         assert!(folder_role("../x").is_err());
     }
 

@@ -177,12 +177,15 @@ pub struct Folder {
 }
 
 /// Standard folders IRIS shows, in display order, with the name used when one is missing.
-pub const FOLDER_ROLES: [(&str, &str); 5] = [
+pub const FOLDER_ROLES: [(&str, &str); 6] = [
     ("inbox", "Inbox"),
     ("sent", "Sent"),
     ("drafts", "Drafts"),
     ("archive", "Archive"),
     ("trash", "Trash"),
+    // Spam the server filed itself. IRIS used to keep this out of the folder
+    // list, so a message the spam filter moved was invisible in the webmail.
+    ("junk", "Junk"),
 ];
 
 /// `Folder::role` of a user-made folder.
