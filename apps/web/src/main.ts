@@ -3282,13 +3282,31 @@ type BlockedRow = {
   attachments: { name: string; codes: string[] }[]
 }
 
+/** Plain words for the inspector's reason codes, so a refusal is readable. */
+const XRAY_CODES: Record<string, string> = {
+  'pdf-javascript': 'The PDF contains JavaScript',
+  'pdf-open-action': 'The PDF runs an action when opened',
+  'pdf-embedded-file': 'The PDF embeds another file',
+  'pdf-suspicious-action': 'The PDF carries a risky action',
+  'pdf-unparsed': 'The PDF could not be parsed',
+  'blocked-type': 'The file is an executable or a script',
+  'type-mismatch': 'The file is not what its name claims',
+  'executable-inside': 'An archive member is an executable',
+  'container-not-listed': 'The archive could not be listed',
+  'macro-enabled': 'The document carries macros',
+  'ole-embedded': 'The document embeds an OLE object',
+}
+const xrayCodeText = (code: string) => XRAY_CODES[code] ?? code
+
 /** A sidebar entry like a folder, but the list comes from the inspector's ledger:
  *  a refused message never reaches a mailbox, so there is nothing to open. */
 async function renderBlocked() {
   const { email } = await ensureAccount()
   setPage({ title: 'Blocked', description: 'Messages refused because an attachment was not clean.', path: '/#/blocked', noindex: true })
+  const logout = btn('btn btn-ghost btn-icon-sm', 'Sign out', 'logout')
+  logout.onclick = async () => { busy(logout, ''); signOut(); await api('/auth/logout', { method: 'POST' }).catch(() => {}); location.hash = '#/signed-out' }
   const topbar = h('header', { className: 'topbar' }, brand(location.hostname),
-    h('div', { className: 'topbar-right' }, accountChip(email)))
+    h('div', { className: 'topbar-right' }, accountChip(email), logout))
   const head = h('header', { className: 'pane-head' }, h('h1', { className: 'pane-title' }, 'Blocked'))
   const ui = mailShell({
     topbar,
@@ -3313,13 +3331,36 @@ async function renderBlocked() {
     ui.list.replaceChildren(emptyState('shield', 'Nothing refused', 'No message with a suspicious attachment has been stopped for your address.'))
     return
   }
-  ui.list.replaceChildren(h('div', { className: 'blocked-list' }, ...rows.map((b) =>
-    h('div', { className: 'blocked-row' },
+  const detail = (b: BlockedRow) => {
+    const names = b.attachments.map((a) => a.name).join(', ')
+    const codes = [...new Set(b.attachments.flatMap((a) => a.codes))]
+    return h('div', { className: 'blocked-detail' },
+      h('h2', { className: 'reader-subject' }, names || b.subject || 'Blocked attachment'),
+      h('p', { className: 'muted' }, `from ${b.from} · ${new Date(b.at_ms).toLocaleString()}`),
+      ...(b.subject ? [h('p', { className: 'muted' }, `Subject: ${b.subject}`)] : []),
+      h('h3', {}, 'Why it was refused'),
+      h('ul', { className: 'blocked-reasons' },
+        ...codes.map((c) => h('li', {}, h('code', {}, xrayCodeText(c)), h('span', { className: 'muted' }, ` (${c})`)))),
+      h('p', { className: 'muted' },
+        'Nothing was stored: the message was refused during the SMTP session, so there is no copy to open. ' +
+        'Structural checks can be wrong, so if this was expected mail, ask the sender to resend the file as a link or inside an archive.')
+    )
+  }
+  const select = (row: HTMLElement, b: BlockedRow) => {
+    for (const el of ui.list.querySelectorAll('.blocked-row')) el.classList.toggle('is-current', el === row)
+    ui.readerBody.replaceChildren(detail(b))
+    ui.show()
+  }
+  ui.list.replaceChildren(h('div', { className: 'blocked-list' }, ...rows.map((b) => {
+    const row = h('button', { type: 'button', className: 'blocked-row' },
       h('div', { className: 'blocked-head' },
         h('strong', {}, b.attachments.map((a) => a.name).join(', ') || b.subject || '(no subject)'),
         h('span', { className: 'muted' }, new Date(b.at_ms).toLocaleString())),
       h('div', { className: 'blocked-meta' }, `from ${b.from}${b.subject ? ` · ${b.subject}` : ''}`),
-      h('div', { className: 'blocked-codes' }, b.attachments.flatMap((a) => a.codes).join(', ') || b.verdict)))))
+      h('div', { className: 'blocked-codes' }, b.attachments.flatMap((a) => a.codes).join(', ') || b.verdict))
+    row.onclick = () => select(row, b)
+    return row
+  })))
 }
 
 // ---------- Admin dashboard ----------

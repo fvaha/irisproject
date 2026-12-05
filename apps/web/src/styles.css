@@ -1024,3 +1024,19 @@ dialog.confirm h2 { font-family: var(--iris-font-display); font-weight: 800; fon
 .blocked-head { display: flex; justify-content: space-between; gap: 12px; align-items: baseline; }
 .blocked-meta { font-size: 13px; color: var(--iris-text-secondary); }
 .blocked-codes { font-family: var(--iris-font-mono); font-size: 11px; color: var(--iris-warning); }
+
+.blocked-row {
+  width: 100%;
+  text-align: left;
+  background: transparent;
+  border: 0;
+  border-bottom: 1px solid var(--iris-border);
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+
+.blocked-row:hover { background: var(--iris-cream-sunk); }
+.blocked-row.is-current { background: var(--iris-cream-sunk); box-shadow: inset 3px 0 0 var(--iris-vermilion); }
+.blocked-detail { padding: 24px 28px; }
+.blocked-reasons { margin: 6px 0 16px; padding-left: 18px; }
