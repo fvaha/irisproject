@@ -1762,8 +1762,10 @@ async function renderMailbox(view: MailView = { kind: 'role', role: 'inbox' }) {
 
   void (async () => {
     try {
-      const r = await api<{ blocked: unknown[] }>('/api/v1/mailxray/blocked')
-      blockedCount.textContent = r.blocked.length ? String(r.blocked.length) : ''
+      const r = await api<{ blocked: { at_ms: number }[] }>('/api/v1/mailxray/blocked')
+      const seen = blockedSeenAt(account?.email ?? '')
+      const unseen = r.blocked.filter((b) => b.at_ms > seen).length
+      blockedCount.textContent = unseen ? String(unseen) : ''
     } catch { /* no inspector: no count */ }
   })()
 
@@ -3282,6 +3284,11 @@ type BlockedRow = {
   attachments: { name: string; codes: string[] }[]
 }
 
+/** When this browser last looked at the Blocked list, so the badge counts what is
+ *  new to the person reading it, the way an unread count does. */
+const blockedSeenKey = (email: string) => `iris.blockedSeen.${email.toLowerCase()}`
+const blockedSeenAt = (email: string) => Number(localStorage.getItem(blockedSeenKey(email)) ?? 0)
+
 /** Plain words for the inspector's reason codes, so a refusal is readable. */
 const XRAY_CODES: Record<string, string> = {
   'pdf-javascript': 'The PDF contains JavaScript',
@@ -3311,11 +3318,13 @@ async function renderBlocked() {
   const ui = mailShell({
     topbar,
     nav: [
+      btn('btn btn-primary compose-btn', 'Compose', 'pen', { onclick: () => compose() }),
       navSection('Mailbox'),
       ...FOLDERS.map((f) => navItem(folderHash(f.role), f.icon, f.label, false)),
       navItem('#/starred', 'star', 'Starred'),
       navItem('#/blocked', 'alert', 'Blocked', true),
       navItem('#/organize', 'filter', 'Organize'),
+      navItem('#/dmarc', 'shield', 'DMARC reports'),
       footerLinks('sidebar-footer'),
     ],
     listTop: [head],
@@ -3326,6 +3335,9 @@ async function renderBlocked() {
   try {
     rows = (await api<{ blocked: BlockedRow[] }>('/api/v1/mailxray/blocked')).blocked
   } catch { rows = [] }
+
+  // Reading the list is what clears the sidebar badge.
+  localStorage.setItem(blockedSeenKey(email), String(Date.now()))
 
   if (!rows.length) {
     ui.list.replaceChildren(emptyState('shield', 'Nothing refused', 'No message with a suspicious attachment has been stopped for your address.'))
