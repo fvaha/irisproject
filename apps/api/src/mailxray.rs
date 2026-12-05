@@ -43,12 +43,19 @@ fn http() -> &'static reqwest::Client {
     })
 }
 
-fn base(s: &crate::AppState) -> Result<&str, ApiError> {
-    let url = s.config.mailxray_url.trim_end_matches('/');
+/// The loopback daemon's base URL, read once from `MAILXRAY_URL`. It is not a
+/// secret and not per-request, so it is resolved at first use and cached.
+fn base() -> Result<&'static str, ApiError> {
+    static URL: OnceLock<String> = OnceLock::new();
+    let url = URL.get_or_init(|| {
+        std::env::var("MAILXRAY_URL")
+            .map(|v| v.trim().trim_end_matches('/').to_owned())
+            .unwrap_or_default()
+    });
     if url.is_empty() {
         return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, "mailxray_unavailable"));
     }
-    Ok(url)
+    Ok(url.as_str())
 }
 
 fn daemon_error(status: StatusCode) -> ApiError {
@@ -65,7 +72,7 @@ pub async fn inspect_attachment(
     axum::Extension(u): axum::Extension<CurrentUser>,
     Path((mailbox_id, message_id, attachment_id)): Path<(String, String, String)>,
 ) -> ApiResult {
-    let upstream = base(&s)?;
+    let upstream = base()?;
     let account = owned_account(&s, &u, &mailbox_id).await?;
     let creds = mailbox_creds(&u, &mailbox_id)?;
     if !valid_message_id(&message_id) || !valid_part_id(&attachment_id) {
@@ -114,7 +121,7 @@ pub async fn attachment_entry(
     Path((mailbox_id, message_id, attachment_id)): Path<(String, String, String)>,
     axum::extract::Query(q): axum::extract::Query<EntryQuery>,
 ) -> ApiResult {
-    let upstream = base(&s)?;
+    let upstream = base()?;
     let account = owned_account(&s, &u, &mailbox_id).await?;
     let creds = mailbox_creds(&u, &mailbox_id)?;
     if !valid_message_id(&message_id) || !valid_part_id(&attachment_id) {
@@ -183,7 +190,7 @@ pub async fn report(
     axum::Extension(_u): axum::Extension<CurrentUser>,
     Path(hash): Path<String>,
 ) -> ApiResult {
-    let upstream = base(&s)?;
+    let upstream = base()?;
     if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_request"));
     }

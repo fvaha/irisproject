@@ -405,6 +405,35 @@ impl JmapClient {
         }
     }
 
+    /// Lists the account's app passwords as (id, description, createdAt).
+    /// Callers evict the oldest when the account's allowance is full.
+    pub async fn list_app_passwords(
+        &self,
+        user: &str,
+        pass: &str,
+    ) -> Result<Vec<(String, String, String)>, MailError> {
+        let r = self
+            .call_using(
+                user,
+                pass,
+                &USING_STALWART,
+                json!([["x:AppPassword/get",
+                    {"ids": null, "properties": ["description", "createdAt"]}, "c"]]),
+            )
+            .await?;
+        let list = r[0]["list"].as_array().cloned().unwrap_or_default();
+        Ok(list
+            .iter()
+            .filter_map(|v| {
+                Some((
+                    v["id"].as_str()?.to_string(),
+                    v["description"].as_str().unwrap_or_default().to_string(),
+                    v["createdAt"].as_str().unwrap_or_default().to_string(),
+                ))
+            })
+            .collect())
+    }
+
     /// Revokes an app password (an app password may revoke itself).
     pub async fn destroy_app_password(
         &self,

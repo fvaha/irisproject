@@ -831,15 +831,36 @@ async fn login(
 
     // Per-session app password: the user's real password is used once here and never kept.
     let session_expiry = auth::expiry_at();
-    let (cred_id, app_secret) = s
+    // One app password per session, revoked on logout. A browser that is closed
+    // instead of signed out leaves its app password behind, and Stalwart's
+    // per-account allowance is small (five by default), so a few stale sessions
+    // would lock the user out of the webmail. When the create fails, evict the
+    // oldest of our own app passwords and try once more; other clients' app
+    // passwords are never touched, because they carry a different description.
+    const SESSION_DESCRIPTION: &str = "IRIS web session";
+    let expiry = session_expiry.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let mut created = s
         .jmap
-        .create_app_password(
-            &email,
-            &b.password,
-            "IRIS web session",
-            &session_expiry.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        )
-        .await?;
+        .create_app_password(&email, &b.password, SESSION_DESCRIPTION, &expiry)
+        .await;
+    if created.is_err() {
+        if let Ok(list) = s.jmap.list_app_passwords(&email, &b.password).await {
+            let mut ours: Vec<(String, String)> = list
+                .into_iter()
+                .filter(|(_, description, _)| description == SESSION_DESCRIPTION)
+                .map(|(id, _, created_at)| (id, created_at))
+                .collect();
+            ours.sort_by(|a, b| a.1.cmp(&b.1));
+            for (id, _) in ours.into_iter().take(2) {
+                let _ = s.jmap.destroy_app_password(&email, &b.password, &id).await;
+            }
+        }
+        created = s
+            .jmap
+            .create_app_password(&email, &b.password, SESSION_DESCRIPTION, &expiry)
+            .await;
+    }
+    let (cred_id, app_secret) = created?;
 
     let token = auth::new_token();
     let user_id = match persist_login(
