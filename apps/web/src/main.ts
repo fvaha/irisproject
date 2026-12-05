@@ -1732,6 +1732,9 @@ async function renderMailbox(view: MailView = { kind: 'role', role: 'inbox' }) {
   const tempNav = navItem('#/temp', 'timer', 'Temporary inbox'); tempNav.classList.add('nav-temp')
   const orgNavItem = navItem('#/organize', 'filter', 'Organize'); orgNavItem.classList.add('nav-organize')
   const adminNav = navItem('#/admin', 'account', 'Admin'); adminNav.classList.add('nav-admin')
+  const blockedCount = h('span', { className: 'nav-count' })
+  const blockedNav = navItem('#/blocked', 'alert', 'Blocked', false, blockedCount)
+  blockedNav.classList.add('nav-blocked')
   const ui = mailShell({
     topbar,
     nav: [
@@ -1744,6 +1747,7 @@ async function renderMailbox(view: MailView = { kind: 'role', role: 'inbox' }) {
       }),
       nav.starred,
       nav.sidebar,
+      blockedNav,
       dmarcNav,
       h('a', { href: viewHash(view), className: 'nav-item nav-mail', 'aria-current': 'page' }, icon('mail'), h('span', { className: 'nav-label' }, 'Mail')),
       ...(BRAND.hideTempInbox ? [] : [navSection('Temporary'), tempNav]),
@@ -1755,6 +1759,13 @@ async function renderMailbox(view: MailView = { kind: 'role', role: 'inbox' }) {
     listBottom: fab,
     idle: idle(),
   })
+
+  void (async () => {
+    try {
+      const r = await api<{ blocked: unknown[] }>('/api/v1/mailxray/blocked')
+      blockedCount.textContent = r.blocked.length ? String(r.blocked.length) : ''
+    } catch { /* no inspector: no count */ }
+  })()
 
   const url = (id: string) => `${base}/messages/${encodeURIComponent(id)}`
 
@@ -2798,28 +2809,6 @@ async function renderOrganize() {
     return run
   }
 
-  // Refused messages: nothing is stored, so this list is the only trace a
-  // recipient gets. It has to say what happened without pretending to be sure.
-  const blockedBox = h('div', { className: 'xray-entries' })
-  const xraySection = section('Blocked attachments',
-    'Messages refused at SMTP time because an attachment was not clean, newest first. Nothing is kept: if this is a false positive, ask the sender to resend the file as a link or inside an archive.',
-    blockedBox)
-  void (async () => {
-    try {
-      const r = await api<{ blocked: { at_ms: number; from: string; subject: string; attachments: { name: string; codes: string[] }[] }[] }>('/api/v1/mailxray/blocked')
-      if (!r.blocked.length) {
-        blockedBox.replaceChildren(h('p', { className: 'muted' }, 'Nothing refused.'))
-        return
-      }
-      blockedBox.replaceChildren(...r.blocked.slice(0, 25).map((b) =>
-        h('div', { className: 'xray-entry' },
-          h('span', {}, `${new Date(b.at_ms).toLocaleString()} · ${b.from} · ${b.attachments.map((a) => a.name).join(', ') || b.subject}`),
-          h('span', { className: 'muted' }, b.attachments.flatMap((a) => a.codes).join(', ')))))
-    } catch {
-      blockedBox.replaceChildren(h('p', { className: 'muted' }, 'Refusals are not available right now.'))
-    }
-  })()
-
   const sigSection = section('Signature', 'Added automatically to new messages. You can still edit or delete it in the composer.',
     sigBox, h('div', { className: 'org-submit' }, sigSave, sigStatus))
 
@@ -2833,7 +2822,7 @@ async function renderOrganize() {
     section('Filters', `Filters run on the mail server as new mail arrives, even when ${BRAND.name} is closed. Moves run last; the first matching move wins.`, filterList, form),
     section('Contacts', 'People you email often. They show up as suggestions when you type in To, Cc or Bcc.', contactList, contactForm),
     aliasSection, catchAllSection,
-    xraySection, sigSection)), mobileNav('organize', account?.is_admin === true))
+    sigSection)), mobileNav('organize', account?.is_admin === true))
   folderList.replaceChildren(skeleton(2))
   try {
     const [, f, ct, sg] = await Promise.all([loadOrg(base), api<{ filters: FilterRule[] }>(`${base}/filters`), api<{ contacts: Contact[] }>('/api/v1/contacts?limit=100'),
@@ -3281,6 +3270,56 @@ function renderNotFound() {
     h('p', { className: 'muted' }, 'The page you’re looking for doesn’t exist or has moved.'),
     h('a', { href: '#/', className: 'btn btn-ink btn-block' }, h('span', { className: 'btn-label' }, 'Go to inbox')),
     ...(BRAND.hideTempInbox ? [] : [h('a', { href: '#/temp', className: 'link' }, 'Get a temporary inbox →')])))
+}
+
+// ---------- Blocked attachments (mailxray ledger) ----------
+/** One refused message, as the daemon recorded it: no payload, just facts. */
+type BlockedRow = {
+  at_ms: number
+  from: string
+  subject: string
+  verdict: string
+  attachments: { name: string; codes: string[] }[]
+}
+
+/** A sidebar entry like a folder, but the list comes from the inspector's ledger:
+ *  a refused message never reaches a mailbox, so there is nothing to open. */
+async function renderBlocked() {
+  const { email } = await ensureAccount()
+  setPage({ title: 'Blocked', description: 'Messages refused because an attachment was not clean.', path: '/#/blocked', noindex: true })
+  const topbar = h('header', { className: 'topbar' }, brand(location.hostname),
+    h('div', { className: 'topbar-right' }, accountChip(email)))
+  const head = h('header', { className: 'pane-head' }, h('h1', { className: 'pane-title' }, 'Blocked'))
+  const ui = mailShell({
+    topbar,
+    nav: [
+      navSection('Mailbox'),
+      ...FOLDERS.map((f) => navItem(folderHash(f.role), f.icon, f.label, false)),
+      navItem('#/starred', 'star', 'Starred'),
+      navItem('#/blocked', 'alert', 'Blocked', true),
+      navItem('#/organize', 'filter', 'Organize'),
+      footerLinks('sidebar-footer'),
+    ],
+    listTop: [head],
+    idle: emptyState('shield', 'Nothing to open', 'A refused message never reaches your mailbox, so there is nothing to read here. The list on the left is the record.'),
+  })
+
+  let rows: BlockedRow[] = []
+  try {
+    rows = (await api<{ blocked: BlockedRow[] }>('/api/v1/mailxray/blocked')).blocked
+  } catch { rows = [] }
+
+  if (!rows.length) {
+    ui.list.replaceChildren(emptyState('shield', 'Nothing refused', 'No message with a suspicious attachment has been stopped for your address.'))
+    return
+  }
+  ui.list.replaceChildren(h('div', { className: 'blocked-list' }, ...rows.map((b) =>
+    h('div', { className: 'blocked-row' },
+      h('div', { className: 'blocked-head' },
+        h('strong', {}, b.attachments.map((a) => a.name).join(', ') || b.subject || '(no subject)'),
+        h('span', { className: 'muted' }, new Date(b.at_ms).toLocaleString())),
+      h('div', { className: 'blocked-meta' }, `from ${b.from}${b.subject ? ` · ${b.subject}` : ''}`),
+      h('div', { className: 'blocked-codes' }, b.attachments.flatMap((a) => a.codes).join(', ') || b.verdict)))))
 }
 
 // ---------- Admin dashboard ----------
@@ -3749,7 +3788,7 @@ function route() {
       if (role) view = { kind: 'role', role }
     }
   } catch { /* malformed escape in the hash */ }
-  const page = r === '/organize' ? renderOrganize() : r === '/dmarc' ? renderDmarc() : r === '/admin' ? renderAdmin() : view ? renderMailbox(view) : undefined
+  const page = r === '/organize' ? renderOrganize() : r === '/blocked' ? renderBlocked() : r === '/dmarc' ? renderDmarc() : r === '/admin' ? renderAdmin() : view ? renderMailbox(view) : undefined
   if (!page) return renderNotFound()
   page.catch((err) => {
     if ((err as HttpError).status === 401) { account = null; return renderLogin() }
