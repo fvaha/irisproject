@@ -1746,8 +1746,8 @@ async function renderMailbox(view: MailView = { kind: 'role', role: 'inbox' }) {
         return a
       }),
       nav.starred,
-      nav.sidebar,
       blockedNav,
+      nav.sidebar,
       dmarcNav,
       h('a', { href: viewHash(view), className: 'nav-item nav-mail', 'aria-current': 'page' }, icon('mail'), h('span', { className: 'nav-label' }, 'Mail')),
       ...(BRAND.hideTempInbox ? [] : [navSection('Temporary'), tempNav]),
