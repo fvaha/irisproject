@@ -421,10 +421,10 @@ function xrayBadge(r: XrayReport) {
           h('p', { className: 'muted' }, `Archive members (${entries.length}${r.details.listed === false ? ', not fully listed' : ''}):`),
           ...memberRows)
       : null
-    panel.append(h('p', { className: 'xray-meta' }, metaLine), reasonList, ...(members ? [members] : []))
+    panel.append(h('p', { className: 'xray-meta' }, metaLine), reasonList, ...(members ? [members] : []),
+      h('p', { className: 'xray-scan' }, 'scanned with vaha-mailxray'))
   }
-  const wrap = h('div', { className: 'xray' }, chip,
-    h('span', { className: 'xray-scan' }, 'scanned with vaha-mailxray'), panel)
+  const wrap = h('div', { className: 'xray' }, chip, panel)
   return wrap
 }
 /** Mint a one-time render URL for `src` mode, or null when the separate
