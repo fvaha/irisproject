@@ -41,6 +41,7 @@ mod html_body;
 mod integration_apps;
 mod integration_keys;
 mod linked_mailboxes;
+mod mailxray;
 mod notify;
 mod organize;
 mod pending_sends;
@@ -357,6 +358,16 @@ async fn main() {
             "/api/v1/mailboxes/:mailbox_id/messages/:message_id/attachments/:attachment_id/preview",
             get(get_attachment_preview),
         )
+        // mailxray: inspect one attachment, and one archive member of it.
+        .route(
+            "/api/v1/mailboxes/:mailbox_id/messages/:message_id/attachments/:attachment_id/inspect",
+            post(mailxray::inspect_attachment),
+        )
+        .route(
+            "/api/v1/mailboxes/:mailbox_id/messages/:message_id/attachments/:attachment_id/entry",
+            post(mailxray::attachment_entry),
+        )
+        .route("/api/v1/mailxray/report/:hash", get(mailxray::report))
         .route(
             "/api/v1/mailboxes/:mailbox_id/folders",
             get(compose::folders).post(organize::create_folder),

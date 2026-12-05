@@ -51,6 +51,7 @@ Current fork state:
 | Fork tag | Upstream base | Notes |
 |---|---|---|
 | v0.5.0 | v0.5.0 | aliases + per-domain catch-all, heartbeat; branding hooks kept on the new copy |
+| v0.6.0 | v0.5.0 | + mailxray attachment verdicts (backend proxy for a loopback mailxrayd, badge and reason panel in the message view) |
 
 ## Licence
 

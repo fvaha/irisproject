@@ -63,6 +63,11 @@ pub struct Config {
     /// account). Never shipped to the browser.
     pub stalwart_admin_user: String,
     pub stalwart_admin_password: String,
+    /// Loopback mailxrayd that inspects attachments (`MAILXRAY_URL`,
+    /// e.g. `http://127.0.0.1:8377`). Empty disables the feature: the
+    /// inspect and report endpoints then answer 503
+    /// `mailxray_unavailable` and the webmail shows no badges.
+    pub mailxray_url: String,
     /// Dedicated mailbox for the heartbeat mail roundtrip
     /// (`GET /heartbeat?roundtrip=true`): the probe sends a test
     /// message from this mailbox to itself and deletes it after
@@ -177,6 +182,9 @@ impl Config {
                 .map(|v| v.trim().to_owned())
                 .unwrap_or_default(),
             stalwart_admin_password: std::env::var("STALWART_ADMIN_PASSWORD").unwrap_or_default(),
+            mailxray_url: std::env::var("MAILXRAY_URL")
+                .map(|v| v.trim().trim_end_matches('/').to_owned())
+                .unwrap_or_default(),
             heartbeat_mailbox_user: std::env::var("IRIS_HEARTBEAT_MAILBOX_USER")
                 .map(|v| v.trim().to_owned())
                 .unwrap_or_default(),

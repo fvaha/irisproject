@@ -5,6 +5,21 @@ import { INTEGRATION_DOCS_HTML } from './docs-integrations'
 type Summary = { id: string; from: string; to: string[]; subject: string; preview: string; received_at: string; is_read: boolean; is_draft?: boolean; has_attachment?: boolean; is_starred?: boolean; labels?: string[]; thread_id?: string | null }
 type Attachment = { part_id: string; blob_id: string; name: string; content_type: string; size: number; disposition?: string | null }
 type MimePart = { part_id: string; content_type: string; name?: string | null; disposition?: string | null; size: number }
+
+/** One mailxray finding. `severity` is info, suspicious or blocked. */
+type XrayReason = { code: string; detail: string; severity: string }
+type XrayEntry = { name: string; verdict: string; size: number }
+/** The report mailxray-core returns for one attachment (schema 1). */
+type XrayReport = {
+  hash: string
+  size: number
+  real_type: string
+  declared_ext?: string | null
+  type_mismatch: boolean
+  verdict: string
+  reasons: XrayReason[]
+  details: { kind: string; format?: string; entries?: XrayEntry[]; listed?: boolean }
+}
 type Detail = Summary & { text_body: string | null; html_body: string | null; cc?: string[]; message_id?: string | null; references?: string[]; attachments?: Attachment[]; mime_parts?: MimePart[]; body_source?: string }
 type TempInbox = { id: string; address: string; access_token: string; expires_at: string; extensions_left?: number }
 type Contact = { id: string; name: string; email: string }
@@ -371,6 +386,46 @@ const errorState = (text: string, retry?: () => void) => h('div', { className: '
 const REMOTE_IMG = /<img\b[^>]*\bsrc\s*=\s*["']?\s*(https?:)?\/\//i
 const fmtBytes = (n: number) => n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`
 const previewable = (a: Attachment) => /\.gz$|\.zip$|\.xml$/i.test(a.name) || /gzip|zip|xml/i.test(a.content_type)
+
+/** Attachment verdict from mailxray: a chip in the row and, behind it, the
+ *  reason codes and (for archives) the member tree. The chip is deliberately
+ *  quiet for a clean file; a blocked or suspicious one is what has to catch the
+ *  eye before the file is opened. */
+function xrayBadge(r: XrayReport) {
+  const verdict = (r.verdict ?? 'clean').toLowerCase()
+  const label = verdict === 'blocked' ? 'blocked' : verdict === 'suspicious' ? 'suspicious' : verdict === 'partial' ? 'partly inspected' : 'clean'
+  const chip = h('button', {
+    type: 'button',
+    className: `xray-badge xray-${verdict}`,
+    title: `Real type ${r.real_type}${r.type_mismatch ? `, declared as ${r.declared_ext ?? 'something else'}` : ''}`,
+  }, label)
+  const panel = h('div', { className: 'xray-panel' })
+  chip.onclick = () => {
+    if (panel.childNodes.length) { panel.replaceChildren(); return }
+    const reasons = r.reasons ?? []
+    const entries = r.details?.kind === 'archive' ? (r.details.entries ?? []) : []
+    const metaLine = `Real type: ${r.real_type}` +
+      (r.type_mismatch ? ` (declared ${r.declared_ext ?? 'unknown'})` : '') +
+      `, ${fmtBytes(r.size)}`
+    const reasonList = reasons.length
+      ? h('ul', { className: 'xray-reasons' },
+          ...reasons.map((x) => h('li', { className: `xray-line xray-${(x.severity ?? 'info').toLowerCase()}` },
+            h('code', {}, x.code), ' ', x.detail)))
+      : h('p', { className: 'muted' }, 'No findings.')
+    const memberRows = entries.slice(0, 40).map((e) =>
+      h('div', { className: `xray-entry xray-${(e.verdict ?? '').toLowerCase()}` },
+        h('span', {}, e.name),
+        h('span', { className: 'muted' }, fmtBytes(e.size))))
+    const members = entries.length
+      ? h('div', { className: 'xray-entries' },
+          h('p', { className: 'muted' }, `Archive members (${entries.length}${r.details.listed === false ? ', not fully listed' : ''}):`),
+          ...memberRows)
+      : null
+    panel.append(h('p', { className: 'xray-meta' }, metaLine), reasonList, ...(members ? [members] : []))
+  }
+  const wrap = h('div', { className: 'xray' }, chip, panel)
+  return wrap
+}
 /** Mint a one-time render URL for `src` mode, or null when the separate
  *  content origin is off / minting failed. Supplied by the caller
  *  (permanent mailboxes only); temp inboxes pass nothing and stay on srcdoc. */
@@ -490,9 +545,20 @@ function messageExtras(url: string, init: RequestInit | undefined, m: Detail) {
         }
         actions.push(pv)
       }
-      return h('div', { className: 'attach-row' },
-        h('div', { className: 'attach-meta' }, h('strong', {}, a.name), h('span', {}, `${a.content_type} · ${fmtBytes(a.size)}`)),
-        h('div', { className: 'attach-actions' }, ...actions), box)
+      const meta = h('div', { className: 'attach-meta' },
+        h('strong', {}, a.name),
+        h('span', {}, `${a.content_type} · ${fmtBytes(a.size)}`))
+      const row = h('div', { className: 'attach-row' },
+        meta, h('div', { className: 'attach-actions' }, ...actions), box)
+      // Inspection is optional: a deployment without mailxrayd answers 503 and
+      // the row simply has no badge.
+      void (async () => {
+        try {
+          const r = await api<XrayReport>(`${url}/attachments/${encodeURIComponent(a.part_id)}/inspect`, { method: 'POST', ...init })
+          meta.append(xrayBadge(r))
+        } catch { /* no daemon, or not inspectable: no badge */ }
+      })()
+      return row
     })
     nodes.push(h('section', { className: 'attach-section' }, h('h2', {}, 'Attachments'), ...rows))
   }

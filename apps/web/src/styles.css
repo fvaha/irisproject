@@ -892,3 +892,99 @@ dialog.confirm h2 { font-family: var(--iris-font-display); font-weight: 800; fon
   .mail-layout[data-view="list"] .list-pane,
   .reader-body > * { animation: none; }
 }
+
+/* ---------- mailxray attachment verdict ---------- */
+/* A row's verdict chip. Clean stays quiet, suspicious and blocked have to be
+   readable on the cream background without shouting. */
+.xray {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  margin-left: 8px;
+}
+
+.xray-badge {
+  font: inherit;
+  font-size: 12px;
+  line-height: 1;
+  padding: 5px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--iris-border);
+  background: transparent;
+  color: var(--iris-text-secondary);
+  cursor: pointer;
+}
+
+.xray-badge:hover {
+  border-color: var(--iris-text-secondary);
+}
+
+.xray-suspicious.xray-badge {
+  border-color: var(--iris-warning);
+  color: var(--iris-warning);
+}
+
+.xray-blocked.xray-badge {
+  border-color: var(--iris-danger);
+  color: var(--iris-danger);
+  font-weight: 600;
+}
+
+.xray-panel {
+  flex-basis: 100%;
+  border: 1px solid var(--iris-border);
+  border-radius: 6px;
+  padding: 8px 10px;
+  background: var(--iris-surface);
+  font-size: 13px;
+}
+
+.xray-panel:empty {
+  display: none;
+}
+
+.xray-meta {
+  margin: 0 0 6px;
+  color: var(--iris-text-secondary);
+  font-size: 12px;
+}
+
+.xray-reasons {
+  margin: 0;
+  padding-left: 18px;
+}
+
+.xray-line code {
+  font-size: 12px;
+}
+
+.xray-line.xray-suspicious {
+  color: var(--iris-warning);
+}
+
+.xray-line.xray-blocked {
+  color: var(--iris-danger);
+}
+
+.xray-entries {
+  margin-top: 8px;
+}
+
+.xray-entry {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 2px 0;
+  font-size: 12px;
+  border-top: 1px solid var(--iris-border);
+}
+
+.xray-entry:first-of-type {
+  border-top: 0;
+}
+
+.xray-entry.xray-blocked span:first-child {
+  color: var(--iris-danger);
+  font-weight: 600;
+}

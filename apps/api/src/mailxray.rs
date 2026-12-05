@@ -1,0 +1,203 @@
+//! Attachment inspection through a loopback mailxrayd.
+//!
+//! The webmail never talks to mailxrayd itself: it is a loopback service with no
+//! auth and no CORS, so the browser asks this backend and the backend fetches
+//! the attachment from the mail server with the caller's own credentials, hands
+//! the bytes to mailxrayd, and returns the report.
+//!
+//!   POST /api/v1/mailboxes/:mb/messages/:msg/attachments/:att/inspect
+//!   GET  /api/v1/mailxray/report/:hash     cached report, for the same caller
+//!
+//! Reads `MAILXRAY_URL` (e.g. `http://127.0.0.1:8377`). While it is empty every
+//! endpoint here answers 503 `mailxray_unavailable`, so a deployment without the
+//! inspector works exactly as before.
+
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use axum::{
+    Json,
+    body::Bytes,
+    extract::{Path, State},
+    http::{StatusCode, header},
+    response::IntoResponse,
+};
+use serde_json::Value;
+
+use iris_config::limits::MAX_ATTACHMENT_BYTES;
+
+use crate::{
+    ApiError, ApiResult, CurrentUser, S, check_read_limit, find_attachment, mailbox_creds,
+    owned_account, valid_message_id, valid_part_id,
+};
+
+/// One shared client: reports are small, but the connection to the loopback
+/// daemon is reused across requests.
+fn http() -> &'static reqwest::Client {
+    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    CLIENT.get_or_init(|| {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .expect("mailxray client")
+    })
+}
+
+fn base(s: &crate::AppState) -> Result<&str, ApiError> {
+    let url = s.config.mailxray_url.trim_end_matches('/');
+    if url.is_empty() {
+        return Err(ApiError(StatusCode::SERVICE_UNAVAILABLE, "mailxray_unavailable"));
+    }
+    Ok(url)
+}
+
+fn daemon_error(status: StatusCode) -> ApiError {
+    if status == StatusCode::NOT_FOUND {
+        ApiError(StatusCode::NOT_FOUND, "not_found")
+    } else {
+        ApiError(StatusCode::BAD_GATEWAY, "mailxray_error")
+    }
+}
+
+/// Inspect one attachment of a message the caller owns.
+pub async fn inspect_attachment(
+    State(s): S,
+    axum::Extension(u): axum::Extension<CurrentUser>,
+    Path((mailbox_id, message_id, attachment_id)): Path<(String, String, String)>,
+) -> ApiResult {
+    let upstream = base(&s)?;
+    let account = owned_account(&s, &u, &mailbox_id).await?;
+    let creds = mailbox_creds(&u, &mailbox_id)?;
+    if !valid_message_id(&message_id) || !valid_part_id(&attachment_id) {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_request"));
+    }
+    check_read_limit(&s, &u).await?;
+
+    let m = s
+        .jmap
+        .get_message(&creds.user, &creds.pass, &account, &message_id)
+        .await?;
+    let a = find_attachment(&m, &attachment_id)
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?;
+    if a.size > MAX_ATTACHMENT_BYTES {
+        return Err(ApiError(StatusCode::PAYLOAD_TOO_LARGE, "too_large"));
+    }
+
+    let bytes = s
+        .jmap
+        .download_blob_bytes(&creds.user, &creds.pass, &account, &a.blob_id, &a.name)
+        .await?;
+
+    let resp = http()
+        .post(format!("{upstream}/inspect"))
+        .query(&[("name", a.name.as_str())])
+        .body(bytes)
+        .send()
+        .await
+        .map_err(|_| ApiError(StatusCode::BAD_GATEWAY, "mailxray_error"))?;
+
+    if !resp.status().is_success() {
+        return Err(daemon_error(resp.status()));
+    }
+    let report: Value = resp
+        .json()
+        .await
+        .map_err(|_| ApiError(StatusCode::BAD_GATEWAY, "mailxray_error"))?;
+    Ok(Json(report).into_response())
+}
+
+/// One archive member, so the card can show what is inside without handing the
+/// archive to the browser. Bounded and inert classes only, decided by the daemon.
+pub async fn attachment_entry(
+    State(s): S,
+    axum::Extension(u): axum::Extension<CurrentUser>,
+    Path((mailbox_id, message_id, attachment_id)): Path<(String, String, String)>,
+    axum::extract::Query(q): axum::extract::Query<EntryQuery>,
+) -> ApiResult {
+    let upstream = base(&s)?;
+    let account = owned_account(&s, &u, &mailbox_id).await?;
+    let creds = mailbox_creds(&u, &mailbox_id)?;
+    if !valid_message_id(&message_id) || !valid_part_id(&attachment_id) {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_request"));
+    }
+    check_read_limit(&s, &u).await?;
+
+    let m = s
+        .jmap
+        .get_message(&creds.user, &creds.pass, &account, &message_id)
+        .await?;
+    let a = find_attachment(&m, &attachment_id)
+        .ok_or(ApiError(StatusCode::NOT_FOUND, "not_found"))?;
+    if a.size > MAX_ATTACHMENT_BYTES {
+        return Err(ApiError(StatusCode::PAYLOAD_TOO_LARGE, "too_large"));
+    }
+    let bytes = s
+        .jmap
+        .download_blob_bytes(&creds.user, &creds.pass, &account, &a.blob_id, &a.name)
+        .await?;
+
+    let resp = http()
+        .post(format!("{upstream}/entry"))
+        .query(&[("path", q.path.as_str())])
+        .body(bytes)
+        .send()
+        .await
+        .map_err(|_| ApiError(StatusCode::BAD_GATEWAY, "mailxray_error"))?;
+
+    let status = resp.status();
+    let content_type = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/octet-stream")
+        .to_string();
+    let body: Bytes = resp
+        .bytes()
+        .await
+        .map_err(|_| ApiError(StatusCode::BAD_GATEWAY, "mailxray_error"))?;
+    if !status.is_success() {
+        return Err(daemon_error(status));
+    }
+    Ok((
+        [
+            (header::CONTENT_TYPE, content_type.as_str()),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (header::CONTENT_DISPOSITION, "inline"),
+            (header::CACHE_CONTROL, "private, max-age=300"),
+        ],
+        body,
+    )
+        .into_response())
+}
+
+#[derive(serde::Deserialize)]
+pub struct EntryQuery {
+    pub path: String,
+}
+
+/// A cached report by content hash. The hash is only a key, so a caller still
+/// needs a session, and a report is only reachable if it was produced for mail
+/// this deployment saw.
+pub async fn report(
+    State(s): S,
+    axum::Extension(_u): axum::Extension<CurrentUser>,
+    Path(hash): Path<String>,
+) -> ApiResult {
+    let upstream = base(&s)?;
+    if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(ApiError(StatusCode::BAD_REQUEST, "invalid_request"));
+    }
+    let resp = http()
+        .get(format!("{upstream}/report/{hash}"))
+        .send()
+        .await
+        .map_err(|_| ApiError(StatusCode::BAD_GATEWAY, "mailxray_error"))?;
+    if !resp.status().is_success() {
+        return Err(daemon_error(resp.status()));
+    }
+    let report: Value = resp
+        .json()
+        .await
+        .map_err(|_| ApiError(StatusCode::BAD_GATEWAY, "mailxray_error"))?;
+    Ok(Json(report).into_response())
+}
