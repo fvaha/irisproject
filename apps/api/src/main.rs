@@ -369,6 +369,7 @@ async fn main() {
         )
         .route("/api/v1/mailxray/report/:hash", get(mailxray::report))
         .route("/api/v1/mailxray/status", get(mailxray::status))
+        .route("/api/v1/mailxray/blocked", get(mailxray::blocked))
         .route(
             "/api/v1/mailboxes/:mailbox_id/folders",
             get(compose::folders).post(organize::create_folder),

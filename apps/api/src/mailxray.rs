@@ -240,3 +240,44 @@ pub async fn status(
     })
     .into_response())
 }
+
+/// Refusals that concerned this user, newest first. The daemon keeps only names,
+/// codes and envelope, so this can say what happened without any payload.
+pub async fn blocked(
+    State(_s): S,
+    axum::Extension(u): axum::Extension<CurrentUser>,
+) -> ApiResult {
+    let Ok(base) = base() else {
+        return Ok(Json(serde_json::json!({ "blocked": [] })).into_response());
+    };
+    let resp = http()
+        .get(format!("{base}/blocked?limit=200"))
+        .send()
+        .await
+        .map_err(|_| ApiError(StatusCode::BAD_GATEWAY, "mailxray_error"))?;
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|_| ApiError(StatusCode::BAD_GATEWAY, "mailxray_error"))?;
+    let me = u.email.to_lowercase();
+    let mine: Vec<Value> = body
+        .get("blocked")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|e| {
+            e.get("to")
+                .and_then(|t| t.as_array())
+                .map(|a| {
+                    a.iter().any(|x| {
+                        x.as_str()
+                            .map(|s| s.eq_ignore_ascii_case(&me))
+                            .unwrap_or(false)
+                    })
+                })
+                .unwrap_or(false)
+        })
+        .collect();
+    Ok(Json(serde_json::json!({ "blocked": mine })).into_response())
+}

@@ -2791,6 +2791,28 @@ async function renderOrganize() {
     return run
   }
 
+  // Refused messages: nothing is stored, so this list is the only trace a
+  // recipient gets. It has to say what happened without pretending to be sure.
+  const blockedBox = h('div', { className: 'xray-entries' })
+  const xraySection = section('Blocked attachments',
+    'Messages refused at SMTP time because an attachment was not clean, newest first. Nothing is kept: if this is a false positive, ask the sender to resend the file as a link or inside an archive.',
+    blockedBox)
+  void (async () => {
+    try {
+      const r = await api<{ blocked: { at_ms: number; from: string; subject: string; attachments: { name: string; codes: string[] }[] }[] }>('/api/v1/mailxray/blocked')
+      if (!r.blocked.length) {
+        blockedBox.replaceChildren(h('p', { className: 'muted' }, 'Nothing refused.'))
+        return
+      }
+      blockedBox.replaceChildren(...r.blocked.slice(0, 25).map((b) =>
+        h('div', { className: 'xray-entry' },
+          h('span', {}, `${new Date(b.at_ms).toLocaleString()} · ${b.from} · ${b.attachments.map((a) => a.name).join(', ') || b.subject}`),
+          h('span', { className: 'muted' }, b.attachments.flatMap((a) => a.codes).join(', ')))))
+    } catch {
+      blockedBox.replaceChildren(h('p', { className: 'muted' }, 'Refusals are not available right now.'))
+    }
+  })()
+
   const sigSection = section('Signature', 'Added automatically to new messages. You can still edit or delete it in the composer.',
     sigBox, h('div', { className: 'org-submit' }, sigSave, sigStatus))
 
@@ -2804,7 +2826,7 @@ async function renderOrganize() {
     section('Filters', `Filters run on the mail server as new mail arrives, even when ${BRAND.name} is closed. Moves run last; the first matching move wins.`, filterList, form),
     section('Contacts', 'People you email often. They show up as suggestions when you type in To, Cc or Bcc.', contactList, contactForm),
     aliasSection, catchAllSection,
-    sigSection)), mobileNav('organize', account?.is_admin === true))
+    xraySection, sigSection)), mobileNav('organize', account?.is_admin === true))
   folderList.replaceChildren(skeleton(2))
   try {
     const [, f, ct, sg] = await Promise.all([loadOrg(base), api<{ filters: FilterRule[] }>(`${base}/filters`), api<{ contacts: Contact[] }>('/api/v1/contacts?limit=100'),
